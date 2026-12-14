@@ -227,8 +227,8 @@ def test_processing_block_out_of_range(codec):
     for value in (0, 19):
         with pytest.raises(ValueError):
             codec.adc_processing_block = value
-    assert codec.dac_processing_block == 1
-    assert codec.adc_processing_block == 1
+    assert codec.dac_processing_block == 3
+    assert codec.adc_processing_block == 2
 
 
 @pytest.mark.parametrize("block", (7, 12, 13, 18))
@@ -236,7 +236,7 @@ def test_adc_processing_block_needs_oversampling_ratio(codec, block):
     """Decimation filters B and C need an ADC oversampling ratio of 64 or 32, not 128."""
     with pytest.raises(ValueError, match="oversampling ratio"):
         codec.adc_processing_block = block
-    assert codec.adc_processing_block == 1
+    assert codec.adc_processing_block == 2
 
 
 def mclk_codec(multiplier, sample_rate=44100):
@@ -253,13 +253,14 @@ def mclk_codec(multiplier, sample_rate=44100):
 def test_processing_block_over_budget(monkeypatch):
     monkeypatch.setattr(relic_tlv320aic3204.pwmio, "PWMOut", lambda *args, **kwargs: None)
     codec = mclk_codec(256)  # A budget of 8
-    codec.dac_processing_block = 1  # Resource class 8
+    assert codec.dac_processing_block == 1  # Falls back from PRB_P3 to PRB_P1, resource class 8
+    assert codec.adc_processing_block == 2
     with pytest.raises(ValueError, match="processing budget of 10"):
         codec.dac_processing_block = 3  # PRB_P3
     assert codec.dac_processing_block == 1
     codec.adc_processing_block = 2  # Resource class 8
     codec = mclk_codec(384)  # A budget of 12
-    codec.dac_processing_block = 3
+    assert codec.dac_processing_block == 3
 
 
 def test_sample_rate_keeps_processing_blocks_within_budget(monkeypatch):
@@ -339,7 +340,6 @@ def test_dac_filter_list(codec):
 
 def test_dac_filter_crosses_page(codec):
     """Biquad F of the left channel ends with C30, the first coefficient of the next page."""
-    codec.dac_processing_block = 2
     codec.dac_filter = (None, None, None, None, None, (0.5, 0.0, 0.0, 0.0, -0.75))
     assert coefficient(codec, 44, 26) == 0x400000
     assert coefficient(codec, 44, 30) == 0x600000
@@ -456,7 +456,6 @@ def test_update_changes_makeup(codec):
 
 
 def test_adc_filter_makeup(codec):
-    codec.adc_processing_block = 2
     codec.adc_volume = 2.0
     codec.adc_filter = Biquad(FilterMode.HIGH_SHELF, 4000, A=10 ** (6 / 40))
     gain = codec._adc_filter_gain
@@ -487,7 +486,7 @@ def test_dac_filter_synthio_modes(codec, mode):
 
 def test_dac_filter_too_many(codec):
     with pytest.raises(ValueError):
-        codec.dac_filter = [None] * 4  # PRB_P1 has biquads A to C
+        codec.dac_filter = [None] * 7  # PRB_P3 has biquads A to F
     assert codec.dac_filter is None
     codec.dac_processing_block = 7  # No biquads
     with pytest.raises(ValueError):
@@ -495,14 +494,23 @@ def test_dac_filter_too_many(codec):
     codec.dac_filter = None
 
 
-def test_adc_filter_needs_processing_block(codec):
+def test_default_processing_blocks(codec):
+    """PRB_P3 and PRB_R2 in place of PRB_P1 and PRB_R1, so that both have biquads."""
+    assert codec.dac_processing_block == 3
+    assert codec.adc_processing_block == 2
+
+
+def test_adc_filter_processing_block(codec):
     with pytest.raises(ValueError):
-        codec.adc_filter = FILTER
-    codec.adc_processing_block = 2
+        codec.adc_filter = [None] * 6  # PRB_R2 has biquads A to E
     codec.adc_filter = [None, None, None, None, (0.5, 0.0, 0.0, 0.0, 0.0)]
     for page in ADC_PAGES:
         assert coefficient(codec, page, 27) == 0x400000  # Biquad E of the left channel
         assert coefficient(codec, page, 59) == 0x400000  # Biquad E of the right channel
+    codec.adc_filter = None
+    codec.adc_processing_block = 1  # PRB_R1 has no biquads
+    with pytest.raises(ValueError):
+        codec.adc_filter = FILTER
 
 
 def test_filter_while_running(codec):
@@ -583,7 +591,7 @@ def test_update_writes_only_changes(codec, monkeypatch):
     writes = count_writes(codec, monkeypatch)
     peaking = Biquad(FilterMode.PEAKING_EQ, 1000, A=0.5)
     codec.dac_filter = [peaking, FILTER]
-    assert len(writes) == 3 * 5 * 2 * 2  # 3 biquads of 5 coefficients, 2 channels, 2 buffers
+    assert len(writes) == 6 * 5 * 2 * 2  # 6 biquads of 5 coefficients, 2 channels, 2 buffers
     writes.clear()
     codec.update()
     assert not writes
@@ -591,9 +599,9 @@ def test_update_writes_only_changes(codec, monkeypatch):
     codec.update()
     assert len(writes) == 5 * 2 * 2  # Only biquad A
     writes.clear()
-    codec.dac_processing_block = 2
+    codec.dac_processing_block = 1
     codec.update()
-    assert len(writes) == 6 * 5 * 2 * 2  # All biquads of the new processing block
+    assert len(writes) == 3 * 5 * 2 * 2  # All biquads of the new processing block
 
 
 def test_update_without_filters(codec, monkeypatch):

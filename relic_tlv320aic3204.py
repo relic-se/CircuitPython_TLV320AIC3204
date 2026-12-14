@@ -745,6 +745,14 @@ class TLV320AIC3204:  # noqa: PLR0904
         self.bit_depth = 16
         self.sample_rate = sample_rate
 
+        # Processing blocks with biquads for both filters, selected while the DAC and ADC are
+        # powered down and once the clocks are set so that they can be checked against them
+        try:
+            self.dac_processing_block = 3  # PRB_P3: 6 biquads and a first-order IIR
+        except ValueError:
+            pass  # Keep PRB_P1 with 3 biquads where the clocks have no room for PRB_P3
+        self.adc_processing_block = 2  # PRB_R2: 5 biquads and a first-order IIR
+
     _software_reset: bool = _PagedRWBit(0, _REG_SOFTWARE_RESET, 0)
 
     def reset(self) -> None:
@@ -995,10 +1003,15 @@ class TLV320AIC3204:  # noqa: PLR0904
     @property
     def dac_processing_block(self) -> int:
         """The signal processing block of the DAC from 1 to 25. See Table 3 in the datasheet for
-        details. Each block has a resource class, which the clock dividers of the
-        :attr:`sample_rate` must leave room for, so larger blocks may raise `ValueError`.
+        details. Can only be changed while the DAC is powered down. Each block has a resource class,
+        which the clock dividers of the :attr:`sample_rate` must leave room for, so larger blocks
+        may raise `ValueError`.
 
-        :default: 1 (PRB_P1)
+        The driver selects PRB_P3, which has 6 biquads for :attr:`dac_filter`, in place of the
+        codec's default of PRB_P1 with 3. Where the clocks do not leave room for PRB_P3, such as
+        with an ``mclk_multiplier`` of 256, it keeps PRB_P1.
+
+        :default: 3 (PRB_P3)
         """
         return self._dac_processing_block
 
@@ -1158,11 +1171,15 @@ class TLV320AIC3204:  # noqa: PLR0904
     @property
     def adc_processing_block(self) -> int:
         """The signal processing block of the ADC from 1 to 18. See Table 2 in the datasheet for
-        details. Each block has a resource class, which the clock dividers of the
-        :attr:`sample_rate` must leave room for, so larger blocks may raise `ValueError`. The
-        driver uses an ADC oversampling ratio of 128, so only PRB_R1 to PRB_R6 are available.
+        details. Can only be changed while the ADC is powered down. Each block has a resource class,
+        which the clock dividers of the :attr:`sample_rate` must leave room for, so larger blocks
+        may raise `ValueError`. The driver uses an ADC oversampling ratio of 128, so only PRB_R1 to
+        PRB_R6 are available.
 
-        :default: 1 (PRB_R1)
+        The driver selects PRB_R2, which has 5 biquads for :attr:`adc_filter`, in place of the
+        codec's default of PRB_R1 with none.
+
+        :default: 2 (PRB_R2)
         """
         return self._adc_processing_block
 
@@ -1306,8 +1323,8 @@ class TLV320AIC3204:  # noqa: PLR0904
         to a `synthio.Biquad`, a list or tuple of them, or `None` to pass audio through unfiltered.
         Can be set while the DAC is running.
 
-        The number of biquads depends on :attr:`dac_processing_block`: the default PRB_P1 has 3,
-        other blocks have up to 6 and some have none. See Table 3 of the datasheet. Biquads that
+        The number of biquads depends on :attr:`dac_processing_block`: the default PRB_P3 has 6,
+        other blocks have fewer and some have none. See Table 3 of the datasheet. Biquads that
         are not given pass audio through unfiltered.
 
         The codec only holds the coefficients, so a `synthio.Biquad` is evaluated at the current
@@ -1338,10 +1355,9 @@ class TLV320AIC3204:  # noqa: PLR0904
         """The biquad filters of the ADC processing block, applied to both channels in series. See
         :attr:`dac_filter`. Can be set while the ADC is running.
 
-        The default processing block PRB_R1 has no biquads, so :attr:`adc_processing_block` must
-        first be set to a block with biquads while the ADC is powered down, such as 2 (PRB_R2) with
-        5. See Table 2 of the datasheet. Attenuation is added back on top of :attr:`adc_volume`, up
-        to its limit of 20 dB.
+        The number of biquads depends on :attr:`adc_processing_block`: the default PRB_R2 has 5,
+        others have 3 or none. See Table 2 of the datasheet. Attenuation is added back on top of
+        :attr:`adc_volume`, up to its limit of 20 dB.
 
         :default: `None`
         """
