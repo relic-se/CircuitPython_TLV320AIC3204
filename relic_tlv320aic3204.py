@@ -117,6 +117,41 @@ _ADC_OSR_32 = const(0b00100000)
 _ADC_OSR_64 = const(0b01000000)
 _ADC_OSR_128 = const(0b10000000)
 
+# The resource class of each processing block from 1, which MDAC * DOSR / 32 (MADC * AOSR / 32)
+# must be at or above (Tables 2-7 and 2-16)
+_DAC_PRB_RESOURCE_CLASS = (
+    8,
+    12,
+    10,
+    4,
+    6,
+    6,
+    6,
+    8,
+    8,
+    10,
+    8,
+    3,
+    4,
+    4,
+    6,
+    4,
+    3,
+    6,
+    4,
+    2,
+    3,
+    2,
+    8,
+    12,
+    12,
+)
+_ADC_PRB_RESOURCE_CLASS = (6, 8, 8, 3, 4, 4, 3, 4, 4, 2, 2, 2, 3, 4, 4, 2, 2, 2)
+
+# The ADC oversampling ratios of the decimation filter of each processing block from 1: filter A
+# for PRB_R1 to PRB_R6, B for PRB_R7 to PRB_R12 and C for PRB_R13 to PRB_R18 (Table 2-7)
+_ADC_PRB_OSR = ((128, 64),) * 6 + ((64,),) * 6 + ((32,),) * 6
+
 _REF_POWERUP_SLOW = const(0b000)
 _REF_POWERUP_40MS = const(0b001)
 _REF_POWERUP_80MS = const(0b010)
@@ -726,6 +761,20 @@ class TLV320AIC3204:  # noqa: PLR0904
             ]
             if config is None:
                 raise ValueError("Sample rate requires a main clock")
+
+        if config is None:
+            # Divide MCLK down to the sample rate with an oversampling ratio of 128
+            ndac = nadc = 1
+            mdac = madc = self._mclk_multiplier // 128
+            dosr = 128
+            aosr = _ADC_OSR_128
+        else:
+            p, r, j, d, ndac, mdac, dosr, nadc, madc, aosr = config
+
+        # The processing blocks must still fit within the processing budget of the new dividers
+        self._check_processing_block(False, self.dac_processing_block, mdac, dosr)
+        self._check_processing_block(True, self.adc_processing_block, madc, aosr)
+
         self._sample_rate = value
 
         # Ensure DAC, ADC and PLL are powered down
@@ -734,18 +783,10 @@ class TLV320AIC3204:  # noqa: PLR0904
         self._pll_enabled = False
         time.sleep(0.001)
 
-        if self._mclk_multiplier is not None:
-            # Divide MCLK down to the sample rate with an oversampling ratio of 128
-            ndac = nadc = 1
-            mdac = madc = self._mclk_multiplier // 128
-            dosr = 128
-            aosr = _ADC_OSR_128
-
+        if config is None:
             # Set mux to route MCLK to CODEC_CLKIN and leave the PLL powered down
             self._codec_clkin = _CODEC_CLKIN_MCLK
         else:
-            p, r, j, d, ndac, mdac, dosr, nadc, madc, aosr = config
-
             # Set PLL clock scaling registers
             self._pll_p = p
             self._pll_r = r
@@ -775,6 +816,36 @@ class TLV320AIC3204:  # noqa: PLR0904
         self._madc_enabled = True
         self._adc_osr = aosr
 
+    def _check_processing_block(  # noqa: PLR6301
+        self, adc: bool, block: int, multiplier: int, osr: int
+    ) -> None:
+        """Raise `ValueError` if a processing block does not exist or does not fit within the
+        processing budget of the clock dividers: MDAC * DOSR / 32 (MADC * AOSR / 32).
+        """
+        if adc:
+            name = f"PRB_R{block}"
+            if not 1 <= block <= len(_ADC_PRB_RESOURCE_CLASS):
+                raise ValueError("The ADC processing block must be from 1 to 18")
+            osr = osr or 256  # The register holds AOSR, with 0 for 256
+            if osr not in _ADC_PRB_OSR[block - 1]:
+                raise ValueError(
+                    f"{name} needs an ADC oversampling ratio of"
+                    f" {' or '.join(map(str, _ADC_PRB_OSR[block - 1]))}, the clocks use {osr}"
+                )
+            resource_class = _ADC_PRB_RESOURCE_CLASS[block - 1]
+        else:
+            name = f"PRB_P{block}"
+            if not 1 <= block <= len(_DAC_PRB_RESOURCE_CLASS):
+                raise ValueError("The DAC processing block must be from 1 to 25")
+            resource_class = _DAC_PRB_RESOURCE_CLASS[block - 1]
+
+        budget = multiplier * osr // 32
+        if budget < resource_class:
+            raise ValueError(
+                f"{name} needs a processing budget of {resource_class}, the clocks give {budget}."
+                " Choose a smaller processing block or another sample rate."
+            )
+
     # DAC
 
     dac_loopback: bool = _PagedRWBit(0, _REG_AUDIO_INTERFACE_3, 5)
@@ -783,12 +854,22 @@ class TLV320AIC3204:  # noqa: PLR0904
     :default: `False`
     """
 
-    dac_processing_block: int = _PagedRWBits(0, 5, _REG_DAC_PROCESSING_BLOCK, 0)
-    """The signal processing block of the DAC from 1 to 25. See Table 3 in the datasheet for
-    details.
+    _dac_processing_block: int = _PagedRWBits(0, 5, _REG_DAC_PROCESSING_BLOCK, 0)
 
-    :default: 1 (PRB_P1)
-    """
+    @property
+    def dac_processing_block(self) -> int:
+        """The signal processing block of the DAC from 1 to 25. See Table 3 in the datasheet for
+        details. Each block has a resource class, which the clock dividers of the
+        :attr:`sample_rate` must leave room for, so larger blocks may raise `ValueError`.
+
+        :default: 1 (PRB_P1)
+        """
+        return self._dac_processing_block
+
+    @dac_processing_block.setter
+    def dac_processing_block(self, value: int) -> None:
+        self._check_processing_block(False, value, self._mdac or 128, self._dac_osr or 1024)
+        self._dac_processing_block = value
 
     left_dac_enabled: bool = _PagedRWBit(0, _REG_DAC_CHANNEL_1, 7)
     """The power state of the left channel of the DAC. Must be enabled to use either the left
@@ -917,12 +998,23 @@ class TLV320AIC3204:  # noqa: PLR0904
     :default: `False`
     """
 
-    adc_processing_block: int = _PagedRWBits(0, 5, _REG_ADC_PROCESSING_BLOCK, 0)
-    """The signal processing block of the ADC from 1 to 18. See Table 2 in the datasheet for
-    details.
+    _adc_processing_block: int = _PagedRWBits(0, 5, _REG_ADC_PROCESSING_BLOCK, 0)
 
-    :default: 1 (PRB_R1)
-    """
+    @property
+    def adc_processing_block(self) -> int:
+        """The signal processing block of the ADC from 1 to 18. See Table 2 in the datasheet for
+        details. Each block has a resource class, which the clock dividers of the
+        :attr:`sample_rate` must leave room for, so larger blocks may raise `ValueError`. The
+        driver uses an ADC oversampling ratio of 128, so only PRB_R1 to PRB_R6 are available.
+
+        :default: 1 (PRB_R1)
+        """
+        return self._adc_processing_block
+
+    @adc_processing_block.setter
+    def adc_processing_block(self, value: int) -> None:
+        self._check_processing_block(True, value, self._madc or 128, self._adc_osr)
+        self._adc_processing_block = value
 
     left_adc_enabled: bool = _PagedRWBit(0, _REG_ADC_CHANNEL_1, 7)
     """The power state of the left channel of the ADC. Also depends on
