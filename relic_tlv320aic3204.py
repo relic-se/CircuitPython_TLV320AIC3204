@@ -373,14 +373,15 @@ _SAMPLE_RATES = (8000, 16000, 32000, 48000, 11025, 22050, 44100)
 
 # PLL configurations when BCLK (32 * sample rate) is the PLL input. Each row keeps PLL_CLK within
 # 80-103 MHz, DOSR * sample rate within 2.8-6.2 MHz and MDAC * DOSR / 32 (MADC * AOSR / 32) at or
-# above the resource class of the default processing blocks. Rates of `None` are not possible
-# because BCLK would be below the minimum PLL input frequency of 512 kHz.
+# above 12, the highest resource class of the processing blocks with interpolation or decimation
+# filter A, such as PRB_P3 with 6 biquads. Rates of `None` are not possible because BCLK would be
+# below the minimum PLL input frequency of 512 kHz.
 _PLL_CONFIG_BCLK = (
     # (PLLP, PLLR, PLLJ, PLLD, NDAC, MDAC, DOSR, NADC, MADC, AOSR)
     None,  # 8000
     (1, 4, 48, 0, 6, 4, 256, 8, 6, _ADC_OSR_128),  # 16000
     (1, 2, 48, 0, 6, 4, 128, 6, 4, _ADC_OSR_128),  # 32000
-    (1, 1, 56, 0, 7, 2, 128, 7, 2, _ADC_OSR_128),  # 48000
+    (1, 1, 60, 0, 5, 3, 128, 5, 3, _ADC_OSR_128),  # 48000
     None,  # 11025
     (1, 2, 60, 0, 5, 3, 256, 5, 6, _ADC_OSR_128),  # 22050
     (1, 1, 60, 0, 5, 3, 128, 5, 3, _ADC_OSR_128),  # 44100
@@ -391,7 +392,7 @@ _PLL_CONFIG_MCLK = (
     (1, 1, 8, 1920, 8, 2, 768, 8, 12, _ADC_OSR_128),  # 8000
     (1, 1, 8, 1920, 6, 4, 256, 8, 6, _ADC_OSR_128),  # 16000
     (1, 1, 8, 1920, 6, 4, 128, 6, 4, _ADC_OSR_128),  # 32000
-    (1, 1, 7, 1680, 7, 2, 128, 7, 2, _ADC_OSR_128),  # 48000
+    (1, 1, 7, 6800, 5, 3, 128, 5, 3, _ADC_OSR_128),  # 48000
     (1, 1, 7, 560, 5, 6, 256, 5, 12, _ADC_OSR_128),  # 11025
     (1, 1, 7, 560, 5, 3, 256, 5, 6, _ADC_OSR_128),  # 22050
     (1, 1, 7, 560, 5, 3, 128, 5, 3, _ADC_OSR_128),  # 44100

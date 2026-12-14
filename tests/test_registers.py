@@ -67,6 +67,7 @@ _module("adafruit_bus_device.i2c_device", I2CDevice=FakeCodec)
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import relic_tlv320aic3204  # noqa: E402
 from relic_tlv320aic3204 import TLV320AIC3204  # noqa: E402
 
 PAGE_0 = 0
@@ -132,3 +133,35 @@ def test_adc_volume(codec, volume):
     codec.left_adc_volume = volume
     assert register(codec, PAGE_0, LEFT_ADC_VOLUME) == round(volume * 2) & 0x7F
     assert codec.left_adc_volume == volume
+
+
+ADC_OSR = {0b00000000: 256, 0b00100000: 32, 0b01000000: 64, 0b10000000: 128}
+
+
+@pytest.mark.parametrize("table", ("_PLL_CONFIG_BCLK", "_PLL_CONFIG_MCLK"))
+def test_pll_configs(table):
+    """Each clock configuration meets the limits of TI SLAA557 and has the processing budget for
+    the processing blocks with filter A of up to resource class 12, such as PRB_P3.
+    """
+    for sample_rate, config in zip(
+        relic_tlv320aic3204._SAMPLE_RATES, getattr(relic_tlv320aic3204, table)
+    ):
+        if config is None:
+            continue
+        p, r, j, d, ndac, mdac, dosr, nadc, madc, aosr = config
+        aosr = ADC_OSR[aosr]
+        pll_clkin = 12_000_000 if table == "_PLL_CONFIG_MCLK" else 32 * sample_rate
+        # PLL_CLKIN / P within 512 kHz to 20 MHz, or 10 MHz to 20 MHz with a fractional J.D
+        assert (10_000_000 if d else 512_000) <= pll_clkin / p <= 20_000_000
+        assert 4 <= j <= 63
+        assert 0 <= d <= 9999
+        pll_clk = pll_clkin * r * (j + d / 10000) / p
+        assert 80_000_000 <= pll_clk <= 103_000_000, sample_rate
+        assert ndac * mdac * dosr * sample_rate == pytest.approx(pll_clk), sample_rate
+        assert nadc * madc * aosr * sample_rate == pytest.approx(pll_clk), sample_rate
+        assert 2_800_000 <= dosr * sample_rate <= 6_200_000, sample_rate
+        assert pll_clk / (ndac * mdac) <= 6_758_000, sample_rate  # DAC_MOD_CLK
+        assert pll_clk / (nadc * madc) <= 6_758_000, sample_rate  # ADC_MOD_CLK
+        assert dosr % 8 == 0  # Interpolation filter A
+        assert mdac * dosr / 32 >= 12, sample_rate
+        assert madc * aosr / 32 >= 12, sample_rate
