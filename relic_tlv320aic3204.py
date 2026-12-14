@@ -828,10 +828,8 @@ class TLV320AIC3204:  # noqa: PLR0904
                 raise ValueError("The ADC processing block must be from 1 to 18")
             osr = osr or 256  # The register holds AOSR, with 0 for 256
             if osr not in _ADC_PRB_OSR[block - 1]:
-                raise ValueError(
-                    f"{name} needs an ADC oversampling ratio of"
-                    f" {' or '.join(map(str, _ADC_PRB_OSR[block - 1]))}, the clocks use {osr}"
-                )
+                ratios = " or ".join(str(ratio) for ratio in _ADC_PRB_OSR[block - 1])
+                raise ValueError(f"{name} needs an ADC oversampling ratio of {ratios}, not {osr}")
             resource_class = _ADC_PRB_RESOURCE_CLASS[block - 1]
         else:
             name = f"PRB_P{block}"
@@ -841,9 +839,11 @@ class TLV320AIC3204:  # noqa: PLR0904
 
         budget = multiplier * osr // 32
         if budget < resource_class:
+            message = (
+                f"{name} needs a processing budget of {resource_class}, the clocks give {budget}"
+            )
             raise ValueError(
-                f"{name} needs a processing budget of {resource_class}, the clocks give {budget}."
-                " Choose a smaller processing block or another sample rate."
+                message + ". Choose a smaller processing block or another sample rate."
             )
 
     # DAC
