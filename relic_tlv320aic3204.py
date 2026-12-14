@@ -21,6 +21,7 @@ Implementation Notes
 * Adafruit's Register library: https://github.com/adafruit/Adafruit_CircuitPython_Register
 """
 
+import math
 import time
 
 import digitalio
@@ -101,6 +102,21 @@ _REG_LEFT_MICPGA_GAIN = const(0x3B)
 _REG_RIGHT_MICPGA_GAIN = const(0x3C)
 _REG_INPUT_POWERUP = const(0x47)
 _REG_REF_POWERUP = const(0x7B)
+
+# Page 8 (ADC) and Page 44 (DAC) Registers
+_REG_ADAPTIVE_FILTERING = const(0x01)
+
+# Coefficient memory. Each 24-bit coefficient Cn is stored MSB first in registers 8 + 4 * (n % 30)
+# onward of page (first page) + n // 30. See the TLV320AIC3204 Application Reference Guide
+# (SLAA557).
+_ADC_COEFFICIENT_PAGES = (8, 26)  # Buffer A, Buffer B
+_DAC_COEFFICIENT_PAGES = (44, 62)  # Buffer A, Buffer B
+_ADC_BIQUAD_COEFFICIENT = (7, 39)  # N0 of biquad A of the left and right channels (Table 2-9)
+_DAC_BIQUAD_COEFFICIENT = (1, 33)  # N0 of biquad A of the left and right channels (Table 2-18)
+
+# The number of biquads of each processing block from 1 (Tables 2-7 and 2-16)
+_ADC_PRB_BIQUADS = (0, 5, 0, 0, 5, 0, 0, 3, 0, 0, 3, 0, 0, 5, 0, 0, 5, 0)
+_DAC_PRB_BIQUADS = (3, 6, 6, 3, 6, 6, 0, 4, 4, 6, 6, 0, 4, 4, 6, 6, 0, 4, 4, 0, 4, 4, 2, 5, 5)
 
 _PLL_CLKIN_MCLK = const(0b00)
 _PLL_CLKIN_BCLK = const(0b01)
@@ -531,6 +547,112 @@ class _PagedVolumeRWBits(_PagedRWBits):
         super().__set__(obj, index)
 
 
+def _block_value(value) -> float:
+    """The present value of a `synthio.BlockInput`: a number or a block such as `synthio.LFO`."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    return float(value.value)
+
+
+def _biquad_coefficients(biquad, sample_rate: int) -> tuple:  # noqa: PLR0912, PLR0914
+    """The coefficients ``(b0, b1, b2, a1, a2)`` of a biquad filter, normalized so that a0 is 1.
+    A `synthio.Biquad` is evaluated with the same formulas as synthio (the Audio EQ Cookbook) at
+    the sample rate of the codec.
+    """
+    if biquad is None:
+        return (1.0, 0.0, 0.0, 0.0, 0.0)
+
+    if isinstance(biquad, (tuple, list)):
+        if len(biquad) == 5:
+            return tuple(float(x) for x in biquad)
+        if len(biquad) == 6:
+            b0, b1, b2, a0, a1, a2 = (float(x) for x in biquad)
+            return (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+        raise ValueError("Need 5 (b0, b1, b2, a1, a2) or 6 (b0, b1, b2, a0, a1, a2) coefficients")
+
+    if hasattr(biquad, "calculate_coefficients"):
+        # Newer versions of CircuitPython evaluate the filter for any sample rate
+        return tuple(biquad.calculate_coefficients(sample_rate))
+
+    import synthio  # noqa: PLC0415
+
+    modes = synthio.FilterMode
+    mode = biquad.mode
+    frequency = _block_value(biquad.frequency)
+    q = _block_value(biquad.Q)
+    a = 1.0 if biquad.A is None else _block_value(biquad.A)
+    if not 0 < frequency < sample_rate / 2:
+        raise ValueError("Biquad frequency must be between 0 Hz and half of the sample rate")
+    if q <= 0 or a <= 0:
+        raise ValueError("Biquad Q and A must be greater than 0")
+
+    w0 = 2 * math.pi * frequency / sample_rate
+    sin_w0 = math.sin(w0)
+    cos_w0 = math.cos(w0)
+    alpha = sin_w0 / (2 * q)
+
+    if mode == modes.PEAKING_EQ:
+        b0, b1, b2 = 1 + alpha * a, -2 * cos_w0, 1 - alpha * a
+        a0, a1, a2 = 1 + alpha / a, -2 * cos_w0, 1 - alpha / a
+    elif mode in (modes.LOW_SHELF, modes.HIGH_SHELF):  # noqa: PLR6201, enums may not be hashable
+        sign = 1 if mode == modes.LOW_SHELF else -1
+        k = 2 * math.sqrt(a) * alpha
+        b0 = a * ((a + 1) - sign * (a - 1) * cos_w0 + k)
+        b1 = sign * 2 * a * ((a - 1) - sign * (a + 1) * cos_w0)
+        b2 = a * ((a + 1) - sign * (a - 1) * cos_w0 - k)
+        a0 = (a + 1) + sign * (a - 1) * cos_w0 + k
+        a1 = -sign * 2 * ((a - 1) + sign * (a + 1) * cos_w0)
+        a2 = (a + 1) + sign * (a - 1) * cos_w0 - k
+    else:
+        a0, a1, a2 = 1 + alpha, -2 * cos_w0, 1 - alpha
+        if mode == modes.LOW_PASS:
+            b0, b1, b2 = (1 - cos_w0) / 2, 1 - cos_w0, (1 - cos_w0) / 2
+        elif mode == modes.HIGH_PASS:
+            b0, b1, b2 = (1 + cos_w0) / 2, -(1 + cos_w0), (1 + cos_w0) / 2
+        elif mode == modes.BAND_PASS:
+            b0, b1, b2 = alpha, 0.0, -alpha
+        elif mode == modes.NOTCH:
+            b0, b1, b2 = 1.0, -2 * cos_w0, 1.0
+        else:
+            raise ValueError("Unsupported biquad filter mode")
+
+    return (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+
+
+def _filter_list(value) -> tuple:
+    """The filters of a value assigned to a filter of the codec: `None`, a filter, or a list or
+    tuple of filters. A filter given as a tuple of coefficients is not a list of filters.
+    """
+    if value is None:
+        return ()
+    if isinstance(value, (tuple, list)) and not (
+        value and all(isinstance(x, (int, float)) for x in value)
+    ):
+        return tuple(value)
+    return (value,)
+
+
+def _fixed_point(value: float) -> int:
+    """A value from -1.0 to 1.0 as a 24-bit two's complement number, limited to its range."""
+    return min(max(round(value * 0x800000), -0x800000), 0x7FFFFF) & 0xFFFFFF
+
+
+def _biquad_registers(coefficients: tuple) -> tuple:
+    """The register values ``(N0, N1, N2, D1, D2)`` of a biquad of the codec and the gain in dB that
+    was applied to the numerator to keep it within range, 0 or less in steps of 0.5 dB to match
+    the steps of the digital volume. The transfer function of the codec is
+    ``(N0 + 2 * N1 * z^-1 + N2 * z^-2) / (2^23 - 2 * D1 * z^-1 - D2 * z^-2)``.
+    """
+    b0, b1, b2, a1, a2 = coefficients
+    numerator = (b0, b1 / 2, b2)
+    peak = max(abs(x) for x in numerator)
+    gain = 0.0 if peak <= 1.0 else -math.ceil(40 * math.log10(peak)) / 2
+    scale = 10 ** (gain / 20)
+    values = tuple(_fixed_point(x * scale) for x in numerator)
+    values += (_fixed_point(-a1 / 2), _fixed_point(-a2))
+    return values, gain
+
+
 class TLV320AIC3204:  # noqa: PLR0904
     """Driver for the TI TLV320AIC3204 Stereo Codec with Line Inputs, Mic Inputs, Line Outputs and
     Headphone Amplifier.
@@ -611,6 +733,11 @@ class TLV320AIC3204:  # noqa: PLR0904
         self._line_output_power_source = SOURCE_LDOIN
         self._headphone_output_power_source = SOURCE_LDOIN
 
+        # Double buffer the filter coefficients so that they can be changed while the DAC or ADC is
+        # running. This can only be enabled while they are powered down.
+        self._dac_adaptive_filtering = True
+        self._adc_adaptive_filtering = True
+
         self.dac_volume = -63.5
         self.adc_volume = -12.0
 
@@ -635,6 +762,15 @@ class TLV320AIC3204:  # noqa: PLR0904
 
         # The device returns to page 0 after a reset, force the next access to select its page
         self._page_cache = None
+
+        # The filters return to passing audio through unfiltered
+        self._dac_filter = self._adc_filter = None
+        self._dac_filter_values = self._adc_filter_values = None
+        self._dac_filter_gain = self._adc_filter_gain = 0.0
+
+        # The volumes return to 0 dB
+        self._left_dac_volume_setting = self._right_dac_volume_setting = 0.0
+        self._left_adc_volume_setting = self._right_adc_volume_setting = 0.0
 
     # Power
 
@@ -951,35 +1087,44 @@ class TLV320AIC3204:  # noqa: PLR0904
 
     _left_dac_volume: int = _PagedRWBits(0, 8, _REG_LEFT_DAC_VOLUME, 0, signed=True)
 
+    _left_dac_volume_setting: float = 0.0
+
     @property
     def left_dac_volume(self) -> float:
         """The digital volume in dB of the left channel of the DAC. Range is -63.5 dB to 24 dB.
+        Gain removed from :attr:`dac_filter` to fit it within the codec is added on top.
 
         :default: 0.0 dB
         """
-        return self._left_dac_volume / 2
+        return self._left_dac_volume_setting
 
     @left_dac_volume.setter
     def left_dac_volume(self, value: float) -> None:
-        self._left_dac_volume = min(max(round(value * 2), -127), 48)
+        self._left_dac_volume_setting = min(max(round(value * 2), -127), 48) / 2
+        self._write_dac_volume()
 
     _right_dac_volume: int = _PagedRWBits(0, 8, _REG_RIGHT_DAC_VOLUME, 0, signed=True)
+
+    _right_dac_volume_setting: float = 0.0
 
     @property
     def right_dac_volume(self) -> float:
         """The digital volume in dB of the right channel of the DAC. Range is -63.5 dB to 24 dB.
+        Gain removed from :attr:`dac_filter` to fit it within the codec is added on top.
 
         :default: 0.0 dB
         """
-        return self._right_dac_volume / 2
+        return self._right_dac_volume_setting
 
     @right_dac_volume.setter
     def right_dac_volume(self, value: float) -> None:
-        self._right_dac_volume = min(max(round(value * 2), -127), 48)
+        self._right_dac_volume_setting = min(max(round(value * 2), -127), 48) / 2
+        self._write_dac_volume()
 
     @property
     def dac_volume(self) -> float:
-        """The digital volume in dB of the DAC. Range is -63.5 dB to 24 dB.
+        """The digital volume in dB of the DAC. Range is -63.5 dB to 24 dB. Gain removed from
+        :attr:`dac_filter` to fit it within the codec is added on top.
 
         :default: 0.0 dB
         """
@@ -989,6 +1134,16 @@ class TLV320AIC3204:  # noqa: PLR0904
     def dac_volume(self, value: float) -> None:
         self.left_dac_volume = value
         self.right_dac_volume = value
+
+    def _write_dac_volume(self) -> None:
+        # The filter gain is 0 or less in steps of 0.5 dB, so it is made up exactly where in range
+        makeup = round(-self._dac_filter_gain * 2)
+        self._left_dac_volume = min(
+            max(round(self._left_dac_volume_setting * 2) + makeup, -127), 48
+        )
+        self._right_dac_volume = min(
+            max(round(self._right_dac_volume_setting * 2) + makeup, -127), 48
+        )
 
     # ADC
 
@@ -1071,37 +1226,46 @@ class TLV320AIC3204:  # noqa: PLR0904
 
     _left_adc_volume: int = _PagedRWBits(0, 7, _REG_LEFT_ADC_VOLUME, 0, signed=True)
 
+    _left_adc_volume_setting: float = 0.0
+
     @property
     def left_adc_volume(self) -> float:
         """The digital volume in dB of the left channel of the ADC. Range is -12 dB to 20 dB in
         0.5 dB increments.
+        Gain removed from :attr:`adc_filter` to fit it within the codec is added on top.
 
         :default: 0.0 dB
         """
-        return self._left_adc_volume / 2
+        return self._left_adc_volume_setting
 
     @left_adc_volume.setter
     def left_adc_volume(self, value: float) -> None:
-        self._left_adc_volume = min(max(round(value * 2), -24), 40)
+        self._left_adc_volume_setting = min(max(round(value * 2), -24), 40) / 2
+        self._write_adc_volume()
 
     _right_adc_volume: int = _PagedRWBits(0, 7, _REG_RIGHT_ADC_VOLUME, 0, signed=True)
+
+    _right_adc_volume_setting: float = 0.0
 
     @property
     def right_adc_volume(self) -> float:
         """The digital volume in dB of the right channel of the ADC. Range is -12 dB to 20 dB in
         0.5 dB increments.
+        Gain removed from :attr:`adc_filter` to fit it within the codec is added on top.
 
         :default: 0.0 dB
         """
-        return self._right_adc_volume / 2
+        return self._right_adc_volume_setting
 
     @right_adc_volume.setter
     def right_adc_volume(self, value: float) -> None:
-        self._right_adc_volume = min(max(round(value * 2), -24), 40)
+        self._right_adc_volume_setting = min(max(round(value * 2), -24), 40) / 2
+        self._write_adc_volume()
 
     @property
     def adc_volume(self) -> float:
-        """The digital volume in dB of the ADC. Range is -12 dB to 20 dB in 0.5 dB increments.
+        """The digital volume in dB of the ADC. Range is -12 dB to 20 dB in 0.5 dB increments. Gain
+        removed from :attr:`adc_filter` to fit it within the codec is added on top.
 
         :default: 0.0 dB
         """
@@ -1111,6 +1275,194 @@ class TLV320AIC3204:  # noqa: PLR0904
     def adc_volume(self, value: float) -> None:
         self.left_adc_volume = value
         self.right_adc_volume = value
+
+    def _write_adc_volume(self) -> None:
+        # The filter gain is 0 or less in steps of 0.5 dB, so it is made up exactly where in range
+        makeup = round(-self._adc_filter_gain * 2)
+        self._left_adc_volume = min(max(round(self._left_adc_volume_setting * 2) + makeup, -24), 40)
+        self._right_adc_volume = min(
+            max(round(self._right_adc_volume_setting * 2) + makeup, -24), 40
+        )
+
+    # Biquad Filters
+
+    _adc_adaptive_filtering: bool = _PagedRWBit(8, _REG_ADAPTIVE_FILTERING, 2)
+    _adc_coefficient_buffer_switch: bool = _PagedRWBit(8, _REG_ADAPTIVE_FILTERING, 0)
+    _dac_adaptive_filtering: bool = _PagedRWBit(44, _REG_ADAPTIVE_FILTERING, 2)
+    _dac_coefficient_buffer_switch: bool = _PagedRWBit(44, _REG_ADAPTIVE_FILTERING, 0)
+
+    # What was assigned to each filter, the register values last written to the codec with the
+    # processing block they were written for, and the gain applied to fit the filter
+    _adc_filter = None
+    _adc_filter_values = None
+    _adc_filter_gain = 0.0
+    _dac_filter = None
+    _dac_filter_values = None
+    _dac_filter_gain = 0.0
+
+    @property
+    def dac_filter(self):
+        """The biquad filters of the DAC processing block, applied to both channels in series. Set
+        to a `synthio.Biquad`, a list or tuple of them, or `None` to pass audio through unfiltered.
+        Can be set while the DAC is running.
+
+        The number of biquads depends on :attr:`dac_processing_block`: the default PRB_P1 has 3,
+        other blocks have up to 6 and some have none. See Table 3 of the datasheet. Biquads that
+        are not given pass audio through unfiltered.
+
+        The codec only holds the coefficients, so a `synthio.Biquad` is evaluated at the current
+        :attr:`sample_rate` with the present value of its ``frequency``, ``Q`` and ``A``. Call
+        :meth:`update` to apply changes to them, such as from a `synthio.LFO`, or a new sample
+        rate. Where CircuitPython provides ``synthio.Biquad.calculate_coefficients()`` it is used,
+        otherwise the driver evaluates the filter with the same formulas.
+
+        Instead of a `synthio.Biquad`, a filter may be given as its coefficients: a tuple of
+        ``(b0, b1, b2, a1, a2)`` normalized so that a0 is 1, or ``(b0, b1, b2, a0, a1, a2)``.
+
+        The coefficients of the codec are limited to -1.0 to 1.0, so a filter with larger
+        coefficients, such as a high shelf boost, is attenuated to fit. The attenuation is added
+        back to the digital volume after the filters, on top of :attr:`dac_volume`, up to its limit
+        of 24 dB, so the filter sounds as intended. Boosting a signal that is near full scale will
+        clip, so lower :attr:`dac_volume` to leave room.
+
+        :default: `None`
+        """
+        return self._dac_filter
+
+    @dac_filter.setter
+    def dac_filter(self, value) -> None:
+        self._write_filter(False, value)
+
+    @property
+    def adc_filter(self):
+        """The biquad filters of the ADC processing block, applied to both channels in series. See
+        :attr:`dac_filter`. Can be set while the ADC is running.
+
+        The default processing block PRB_R1 has no biquads, so :attr:`adc_processing_block` must
+        first be set to a block with biquads while the ADC is powered down, such as 2 (PRB_R2) with
+        5. See Table 2 of the datasheet. Attenuation is added back on top of :attr:`adc_volume`, up
+        to its limit of 20 dB.
+
+        :default: `None`
+        """
+        return self._adc_filter
+
+    @adc_filter.setter
+    def adc_filter(self, value) -> None:
+        self._write_filter(True, value)
+
+    def update(self) -> None:
+        """Apply changes to the objects assigned to the codec: the ``frequency``, ``Q`` and ``A``
+        of each `synthio.Biquad` of :attr:`dac_filter` and :attr:`adc_filter`, and the
+        :attr:`sample_rate`. Call this regularly, such as in the main loop, for filters that change
+        over time. Only coefficients that changed are written to the codec.
+        """
+        if self._dac_filter is not None:
+            self._write_filter(False, self._dac_filter)
+        if self._adc_filter is not None:
+            self._write_filter(True, self._adc_filter)
+
+    def _write_filter(self, adc: bool, value) -> None:  # noqa: PLR0914
+        if adc:
+            block = self.adc_processing_block
+            counts = _ADC_PRB_BIQUADS
+            first = _ADC_BIQUAD_COEFFICIENT
+            name = "ADC"
+        else:
+            block = self.dac_processing_block
+            counts = _DAC_PRB_BIQUADS
+            first = _DAC_BIQUAD_COEFFICIENT
+            name = "DAC"
+        prefix = "_adc" if adc else "_dac"
+
+        filters = _filter_list(value)
+        count = counts[block - 1] if 1 <= block <= len(counts) else 0
+        if len(filters) > count:
+            raise ValueError(
+                f"The {name} processing block {block} has {count} biquads, got {len(filters)}"
+            )
+
+        values = []
+        gain = 0.0
+        sample_rate = self.sample_rate
+        for i in range(count):
+            biquad = filters[i] if i < len(filters) else None
+            biquad_values, biquad_gain = _biquad_registers(
+                _biquad_coefficients(biquad, sample_rate)
+            )
+            values.extend(biquad_values)
+            gain += biquad_gain
+
+        # Write only the coefficients that differ from what the codec holds
+        written = getattr(self, prefix + "_filter_values")
+        if written is None or written[0] != block:
+            changes = list(enumerate(values))
+        else:
+            changes = [(i, v) for i, (v, w) in enumerate(zip(values, written[1])) if v != w]
+        coefficients = [(first[0] + i, v) for i, v in changes]
+        coefficients += [(first[1] + i, v) for i, v in changes]
+
+        # Lower the volume before the filters get louder and raise it after they get quieter
+        previous_gain = getattr(self, prefix + "_filter_gain")
+        louder = gain > previous_gain
+        if louder:
+            self._set_filter_gain(adc, gain)
+        if coefficients:
+            try:
+                self._write_coefficient_buffers(adc, coefficients)
+            except RuntimeError:
+                self._set_filter_gain(adc, previous_gain)
+                raise
+        if not louder:
+            self._set_filter_gain(adc, gain)
+
+        setattr(self, prefix + "_filter", value)
+        setattr(self, prefix + "_filter_values", (block, values))
+
+    def _set_filter_gain(self, adc: bool, gain: float) -> None:
+        if adc:
+            if gain != self._adc_filter_gain:
+                self._adc_filter_gain = gain
+                self._write_adc_volume()
+        elif gain != self._dac_filter_gain:
+            self._dac_filter_gain = gain
+            self._write_dac_volume()
+
+    def _write_coefficient_buffers(self, adc: bool, coefficients: list) -> None:
+        if adc:
+            pages = _ADC_COEFFICIENT_PAGES
+            running = self.left_adc_enabled or self.right_adc_enabled
+            prefix, name = "_adc", "ADC"
+        else:
+            pages = _DAC_COEFFICIENT_PAGES
+            running = self.left_dac_enabled or self.right_dac_enabled
+            prefix, name = "_dac", "DAC"
+
+        if not running:
+            # The coefficients are written to the buffer that is addressed, so write both
+            setattr(self, prefix + "_adaptive_filtering", True)
+            for page in pages:
+                self._write_coefficients(page, coefficients)
+            return
+
+        if not getattr(self, prefix + "_adaptive_filtering"):
+            raise RuntimeError(f"Power down the {name} to change its filters")
+
+        # While running, the coefficients are written to the buffer that is not in use. Switch
+        # buffers at the next sample and write the other one so that both stay the same.
+        self._write_coefficients(pages[0], coefficients)
+        setattr(self, prefix + "_coefficient_buffer_switch", True)
+        deadline = time.monotonic() + 0.05
+        while getattr(self, prefix + "_coefficient_buffer_switch") and time.monotonic() < deadline:
+            pass
+        self._write_coefficients(pages[0], coefficients)
+
+    def _write_coefficients(self, page: int, coefficients: list) -> None:
+        for number, value in coefficients:
+            self._page = page + number // 30
+            register = 8 + (number % 30) * 4
+            with self.i2c_device as i2c:
+                i2c.write(bytes((register, value >> 16, (value >> 8) & 0xFF, value & 0xFF)))
 
     # Headphone Output
 

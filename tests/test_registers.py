@@ -72,6 +72,33 @@ _module("adafruit_bus_device.i2c_device", I2CDevice=FakeCodec)
 # annotations on Python versions that evaluate them
 _module("adafruit_bus_device.spi_device", SPIDevice=object)
 
+
+class Biquad:
+    """Stands in for ``synthio.Biquad``, which only holds the settings of a filter."""
+
+    def __init__(self, mode, frequency, Q=0.7071067811865475, A=None):  # noqa: N803
+        self.mode = mode
+        self.frequency = frequency
+        self.Q = Q
+        self.A = A
+
+
+FilterMode = types.SimpleNamespace(
+    **{
+        name: name
+        for name in (
+            "LOW_PASS",
+            "HIGH_PASS",
+            "BAND_PASS",
+            "NOTCH",
+            "LOW_SHELF",
+            "HIGH_SHELF",
+            "PEAKING_EQ",
+        )
+    }
+)
+_module("synthio", Biquad=Biquad, FilterMode=FilterMode)
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import relic_tlv320aic3204  # noqa: E402
@@ -247,3 +274,338 @@ def test_sample_rate_keeps_processing_blocks_within_budget(monkeypatch):
         codec.sample_rate = 48000
     assert codec.sample_rate == 44100
     assert codec._mdac == register
+
+
+def coefficient(codec, page, number):
+    """The 24-bit coefficient Cn from the coefficient pages that begin at ``page``."""
+    page += number // 30
+    address = 8 + (number % 30) * 4
+    value = (
+        register(codec, page, address) << 16
+        | register(codec, page, address + 1) << 8
+        | register(codec, page, address + 2)
+    )
+    return value - (1 << 24) if value & 0x800000 else value
+
+
+def biquad(codec, page, number):
+    """N0, N1, N2, D1 and D2 of a biquad as floats."""
+    return [coefficient(codec, page, number + i) / 2**23 for i in range(5)]
+
+
+DAC_PAGES = (44, 62)
+ADC_PAGES = (8, 26)
+
+
+FILTER = (0.25, 0.5, 0.25, -0.5, 0.125)
+FILTER_REGISTERS = [0.25, 0.25, 0.25, 0.25, -0.125]
+PASS_THROUGH = (1.0, 0.0, 0.0, 0.0, 0.0)
+
+
+def count_writes(codec, monkeypatch):
+    """Counts the coefficients that are written to the codec."""
+    writes = []
+    write = codec._write_coefficients
+
+    def counting(page, coefficients):
+        writes.extend(coefficients)
+        write(page, coefficients)
+
+    monkeypatch.setattr(codec, "_write_coefficients", counting)
+    return writes
+
+
+def test_dac_filter_tuple(codec):
+    """N1 and D1 are halved and D1 and D2 are negated. Both buffers of both channels are written."""
+    codec.dac_filter = FILTER
+    assert codec.dac_filter == FILTER
+    assert codec._dac_filter_gain == 0.0
+    for page in DAC_PAGES:
+        for number in (1, 33):  # Biquad A of the left and right channels
+            assert biquad(codec, page, number) == FILTER_REGISTERS
+        assert coefficient(codec, page, 6) == 0x7FFFFF  # Biquad B passes through
+
+
+def test_dac_filter_list(codec):
+    """Biquads are configured in order and the rest pass through."""
+    codec.dac_filter = [PASS_THROUGH, FILTER]
+    assert codec.dac_filter == [PASS_THROUGH, FILTER]
+    for page in DAC_PAGES:
+        assert coefficient(codec, page, 1) == 0x7FFFFF
+        for number in (6, 38):  # Biquad B of the left and right channels
+            assert biquad(codec, page, number) == FILTER_REGISTERS
+        assert coefficient(codec, page, 11) == 0x7FFFFF
+
+
+def test_dac_filter_crosses_page(codec):
+    """Biquad F of the left channel ends with C30, the first coefficient of the next page."""
+    codec.dac_processing_block = 2
+    codec.dac_filter = (None, None, None, None, None, (0.5, 0.0, 0.0, 0.0, -0.75))
+    assert coefficient(codec, 44, 26) == 0x400000
+    assert coefficient(codec, 44, 30) == 0x600000
+    assert register(codec, 45, 8) == 0x60
+    assert coefficient(codec, 44, 62) == 0x600000  # Right channel
+
+
+def test_dac_filter_none_passes_through(codec):
+    codec.dac_filter = FILTER
+    codec.dac_filter = None
+    assert codec.dac_filter is None
+    assert coefficient(codec, 44, 1) == 0x7FFFFF
+    assert [coefficient(codec, 44, n) for n in range(2, 6)] == [0, 0, 0, 0]
+
+
+def test_dac_filter_a0(codec):
+    codec.dac_filter = (0.5, 1.0, 0.5, 2.0, -1.0, 0.25)
+    assert biquad(codec, 44, 1) == FILTER_REGISTERS
+
+
+def test_dac_filter_synthio_low_pass(codec):
+    import math  # noqa: PLC0415
+
+    codec.sample_rate = 48000
+    low_pass = Biquad(FilterMode.LOW_PASS, 1000)
+    codec.dac_filter = low_pass
+    assert codec.dac_filter is low_pass
+    w0 = 2 * math.pi * 1000 / 48000
+    alpha = math.sin(w0) / (2 * 0.7071067811865475)
+    a0 = 1 + alpha
+    b0 = (1 - math.cos(w0)) / 2 / a0
+    expected = [b0, b0, b0, math.cos(w0) / a0, -(1 - alpha) / a0]
+    actual = biquad(codec, 44, 1)
+    assert actual == pytest.approx(expected, abs=2**-23)
+    # Unity gain at DC: (N0 + 2 * N1 + N2) / (1 - 2 * D1 - D2)
+    assert (actual[0] + 2 * actual[1] + actual[2]) / (
+        1 - 2 * actual[3] - actual[4]
+    ) == pytest.approx(1, abs=1e-4)
+
+
+LEFT_DAC_VOLUME = 0x41
+RIGHT_DAC_VOLUME = 0x42
+RIGHT_ADC_VOLUME = 0x54
+
+
+def volume_register(codec, address, bits=8):
+    """A volume register in dB."""
+    value = register(codec, PAGE_0, address)
+    return (value - (1 << bits) if value & (1 << (bits - 1)) else value) / 2
+
+
+def test_dac_filter_synthio_boost_is_made_up(codec):
+    """A 12 dB high shelf cannot be represented without scaling down the numerator. The
+    attenuation, in steps of 0.5 dB, is added to the digital volume, which still reports its own
+    setting.
+    """
+    codec.dac_volume = -6.0
+    codec.dac_filter = Biquad(FilterMode.HIGH_SHELF, 4000, A=10 ** (12 / 40))
+    gain = codec._dac_filter_gain
+    assert gain < 0
+    assert gain * 2 == round(gain * 2)
+    n0, n1, n2, d1, d2 = biquad(codec, 44, 1)
+    assert max(abs(n0), abs(n1), abs(n2)) <= 1
+    # The gain at Nyquist: (N0 - 2 * N1 + N2) / (1 + 2 * D1 - D2)
+    hf_gain_db = 20 * __import__("math").log10((n0 - 2 * n1 + n2) / (1 + 2 * d1 - d2))
+    assert hf_gain_db - gain == pytest.approx(12, abs=0.1)
+    assert codec.dac_volume == -6.0
+    assert volume_register(codec, LEFT_DAC_VOLUME) == -6.0 - gain
+    assert volume_register(codec, RIGHT_DAC_VOLUME) == -6.0 - gain
+    # The overall gain of the treble is the volume plus the shelf
+    assert hf_gain_db + volume_register(codec, LEFT_DAC_VOLUME) == pytest.approx(6, abs=0.1)
+
+
+def test_dac_volume_with_filter(codec):
+    codec.dac_filter = Biquad(FilterMode.PEAKING_EQ, 1000, Q=1, A=10 ** (6 / 40))
+    gain = codec._dac_filter_gain
+    assert gain < 0
+    codec.left_dac_volume = -10.0
+    codec.right_dac_volume = 3.0
+    assert codec.left_dac_volume == -10.0
+    assert codec.right_dac_volume == 3.0
+    assert volume_register(codec, LEFT_DAC_VOLUME) == -10.0 - gain
+    assert volume_register(codec, RIGHT_DAC_VOLUME) == 3.0 - gain
+    codec.dac_volume = 24.0  # The makeup is limited by the range of the register
+    assert codec.dac_volume == 24.0
+    assert volume_register(codec, LEFT_DAC_VOLUME) == 24.0
+    codec.dac_volume = 0.0
+    codec.dac_filter = None
+    assert volume_register(codec, LEFT_DAC_VOLUME) == 0.0
+
+
+def test_filter_gain_adds_up(codec):
+    boost = Biquad(FilterMode.HIGH_SHELF, 4000, A=10 ** (12 / 40))
+    codec.dac_volume = 0.0
+    codec.dac_filter = boost
+    gain = codec._dac_filter_gain
+    codec.dac_filter = (boost, boost)
+    assert codec._dac_filter_gain == 2 * gain
+    assert volume_register(codec, LEFT_DAC_VOLUME) == -2 * gain
+
+
+def test_update_changes_makeup(codec):
+    codec.dac_volume = 0.0
+    shelf = Biquad(FilterMode.HIGH_SHELF, 4000, A=10 ** (6 / 40))
+    codec.dac_filter = shelf
+    before = volume_register(codec, LEFT_DAC_VOLUME)
+    assert before > 0
+    shelf.A = 10 ** (12 / 40)
+    codec.update()
+    assert volume_register(codec, LEFT_DAC_VOLUME) > before
+    shelf.A = 10 ** (-6 / 40)  # A cut needs no makeup
+    codec.update()
+    assert volume_register(codec, LEFT_DAC_VOLUME) == 0.0
+
+
+def test_adc_filter_makeup(codec):
+    codec.adc_processing_block = 2
+    codec.adc_volume = 2.0
+    codec.adc_filter = Biquad(FilterMode.HIGH_SHELF, 4000, A=10 ** (6 / 40))
+    gain = codec._adc_filter_gain
+    assert gain < 0
+    assert codec.adc_volume == 2.0
+    assert volume_register(codec, RIGHT_ADC_VOLUME, bits=7) == 2.0 - gain
+
+
+def test_failed_filter_keeps_volume(codec):
+    codec.dac_volume = 0.0
+    codec.dac_filter = Biquad(FilterMode.HIGH_SHELF, 4000, A=10 ** (12 / 40))
+    made_up = volume_register(codec, LEFT_DAC_VOLUME)
+    codec._dac_adaptive_filtering = False
+    codec.dac_enabled = True
+    with pytest.raises(RuntimeError):
+        codec.dac_filter = None
+    assert volume_register(codec, LEFT_DAC_VOLUME) == made_up
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ("HIGH_PASS", "BAND_PASS", "NOTCH", "HIGH_SHELF", "PEAKING_EQ"),
+)
+def test_dac_filter_synthio_modes(codec, mode):
+    codec.dac_filter = Biquad(getattr(FilterMode, mode), 2000, Q=2, A=0.5)
+    assert coefficient(codec, 44, 1) != 0
+
+
+def test_dac_filter_too_many(codec):
+    with pytest.raises(ValueError):
+        codec.dac_filter = [None] * 4  # PRB_P1 has biquads A to C
+    assert codec.dac_filter is None
+    codec.dac_processing_block = 7  # No biquads
+    with pytest.raises(ValueError):
+        codec.dac_filter = FILTER
+    codec.dac_filter = None
+
+
+def test_adc_filter_needs_processing_block(codec):
+    with pytest.raises(ValueError):
+        codec.adc_filter = FILTER
+    codec.adc_processing_block = 2
+    codec.adc_filter = [None, None, None, None, (0.5, 0.0, 0.0, 0.0, 0.0)]
+    for page in ADC_PAGES:
+        assert coefficient(codec, page, 27) == 0x400000  # Biquad E of the left channel
+        assert coefficient(codec, page, 59) == 0x400000  # Biquad E of the right channel
+
+
+def test_filter_while_running(codec):
+    """The buffers are switched and written twice. The stand-in never completes the switch."""
+    assert register(codec, 44, 1) & 0b100  # Adaptive filtering enabled at start-up
+    codec.dac_enabled = True
+    codec.dac_filter = (0.5, 0.0, 0.0, 0.0, 0.0)
+    assert coefficient(codec, 44, 1) == 0x400000
+    assert register(codec, 44, 1) & 0b001
+
+
+def test_filter_while_running_without_adaptive_filtering(codec):
+    codec._dac_adaptive_filtering = False
+    codec.dac_enabled = True
+    with pytest.raises(RuntimeError):
+        codec.dac_filter = FILTER
+    assert codec.dac_filter is None
+
+
+def test_bad_filter(codec):
+    with pytest.raises(ValueError):
+        codec.dac_filter = (1, 2, 3)
+    with pytest.raises(ValueError):
+        codec.dac_filter = Biquad(FilterMode.LOW_PASS, 30000)
+    assert codec.dac_filter is None
+
+
+def test_dac_filter_firmware_coefficients(codec):
+    """A ``synthio.Biquad`` that provides its own coefficients is evaluated at the codec rate."""
+
+    class FirmwareBiquad(Biquad):
+        def calculate_coefficients(self, sample_rate):
+            self.sample_rate = sample_rate
+            return FILTER
+
+    codec.sample_rate = 32000
+    firmware_biquad = FirmwareBiquad(FilterMode.LOW_PASS, 1000)
+    codec.dac_filter = firmware_biquad
+    assert firmware_biquad.sample_rate == 32000
+    assert biquad(codec, 44, 1) == FILTER_REGISTERS
+
+
+def test_update_applies_changes(codec):
+    codec.sample_rate = 48000
+    low_pass = Biquad(FilterMode.LOW_PASS, 1000)
+    codec.dac_filter = low_pass
+    before = biquad(codec, 44, 1)
+    low_pass.frequency = 4000
+    codec.update()
+    after = biquad(codec, 44, 1)
+    assert after != before
+    assert after == biquad(codec, 44, 33) == biquad(codec, 62, 1)
+    codec.dac_filter = Biquad(FilterMode.LOW_PASS, 4000)
+    assert biquad(codec, 44, 1) == after
+
+
+def test_update_applies_sample_rate(codec):
+    codec.sample_rate = 48000
+    codec.dac_filter = Biquad(FilterMode.LOW_PASS, 1000)
+    before = biquad(codec, 44, 1)
+    codec.sample_rate = 16000
+    codec.update()
+    assert biquad(codec, 44, 1) != before
+
+
+def test_update_follows_block_input(codec):
+    """A ``synthio.LFO`` or other block is read at its present value."""
+    lfo = types.SimpleNamespace(value=1000)
+    codec.sample_rate = 48000
+    codec.dac_filter = Biquad(FilterMode.LOW_PASS, lfo)
+    before = biquad(codec, 44, 1)
+    lfo.value = 2000
+    codec.update()
+    assert biquad(codec, 44, 1) != before
+
+
+def test_update_writes_only_changes(codec, monkeypatch):
+    writes = count_writes(codec, monkeypatch)
+    peaking = Biquad(FilterMode.PEAKING_EQ, 1000, A=0.5)
+    codec.dac_filter = [peaking, FILTER]
+    assert len(writes) == 3 * 5 * 2 * 2  # 3 biquads of 5 coefficients, 2 channels, 2 buffers
+    writes.clear()
+    codec.update()
+    assert not writes
+    peaking.A = 0.25
+    codec.update()
+    assert len(writes) == 5 * 2 * 2  # Only biquad A
+    writes.clear()
+    codec.dac_processing_block = 2
+    codec.update()
+    assert len(writes) == 6 * 5 * 2 * 2  # All biquads of the new processing block
+
+
+def test_update_without_filters(codec, monkeypatch):
+    writes = count_writes(codec, monkeypatch)
+    codec.update()
+    assert not writes
+
+
+def test_reset_clears_filters(codec):
+    codec.dac_volume = -6.0
+    codec.dac_filter = FILTER
+    codec.reset()
+    assert codec.dac_filter is None
+    assert codec._dac_filter_gain == 0.0
+    assert codec.dac_volume == 0.0
