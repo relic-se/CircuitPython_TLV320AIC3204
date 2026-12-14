@@ -68,6 +68,9 @@ _module("busio", I2C=object)
 _module("micropython", const=lambda value: value)
 _module("adafruit_bus_device")
 _module("adafruit_bus_device.i2c_device", I2CDevice=FakeCodec)
+# Imported by circuitpython_typing.device_drivers, which adafruit_register needs for its type
+# annotations on Python versions that evaluate them
+_module("adafruit_bus_device.spi_device", SPIDevice=object)
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
