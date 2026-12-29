@@ -1676,11 +1676,27 @@ class TLV320AIC3204:  # noqa: PLR0904
         # While running, the coefficients are written to the buffer that is not in use. Switch
         # buffers at the next sample and write the other one so that both stay the same.
         self._write_coefficients(pages[0], coefficients)
-        setattr(self, prefix + "_coefficient_buffer_switch", True)
-        deadline = time.monotonic() + 0.05
-        while getattr(self, prefix + "_coefficient_buffer_switch") and time.monotonic() < deadline:
-            pass
+        if not self._switch_coefficient_buffers(prefix):
+            # The switch had to wait: the filters are not running yet, although they are powered,
+            # which takes tens of milliseconds after power-up. Until then each buffer has its own
+            # pages, and the switch makes the filters start with the buffer that was not written.
+            # Write that one as well, then repeat the switch in case they have started by now.
+            self._write_coefficients(pages[1], coefficients)
+            self._switch_coefficient_buffers(prefix)
         self._write_coefficients(pages[0], coefficients)
+
+    def _switch_coefficient_buffers(self, prefix: str) -> bool:
+        """Switch the coefficient buffers and wait for it. Returns whether they switched at once,
+        which they do at the next sample while the filters are running.
+        """
+        name = prefix + "_coefficient_buffer_switch"
+        setattr(self, name, True)
+        if not getattr(self, name):
+            return True
+        deadline = time.monotonic() + 0.05
+        while getattr(self, name) and time.monotonic() < deadline:
+            pass
+        return False
 
     def _write_coefficients(self, page: int, coefficients: list) -> None:
         # A coefficient is 3 registers followed by a reserved one, which is written as 0 so that

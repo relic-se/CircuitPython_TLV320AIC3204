@@ -24,6 +24,8 @@ class FakeCodec:
         self.registers = dict(self.RESET_VALUES)
         # Every write and read as ("w" or "r", page, first register, number of registers)
         self.log = []
+        # Whether the filters run: a switch of the coefficient buffers then completes at once
+        self.filters_running = True
 
     def __enter__(self):
         return self
@@ -42,7 +44,9 @@ class FakeCodec:
                 self.registers.clear()  # software reset
                 self.registers.update(self.RESET_VALUES)
             else:
-                self.registers[self.page, register] = value
+                # A switch of the coefficient buffers is done at once while the filters run
+                switch = self.filters_running and self.page in {8, 44} and register == 1
+                self.registers[self.page, register] = value & ~1 if switch else value
 
     def write_then_readinto(  # noqa: PLR0913
         self, out_buffer, in_buffer, *, out_start=0, out_end=None, in_start=0, in_end=None
@@ -521,12 +525,27 @@ def test_adc_filter_processing_block(codec):
 
 
 def test_filter_while_running(codec):
-    """The buffers are switched and written twice. The stand-in never completes the switch."""
+    """The buffers are switched and the buffer that is not in use is written before and after."""
     assert register(codec, 44, 1) & 0b100  # Adaptive filtering enabled at start-up
     codec.dac_enabled = True
-    codec.dac_filter = (0.0, 0.0, 0.5, 0.0, 0.0)
-    assert coefficient(codec, 44, 1) == 0x400000
-    assert register(codec, 44, 1) & 0b001
+    codec.i2c_device.log.clear()
+    codec.dac_filter = FILTER
+    assert biquad(codec, 44, 1) == FILTER_REGISTERS
+    assert [page for page, _, _ in coefficient_writes(codec) if page in {44, 62}] == [44, 44]
+
+
+def test_filter_before_the_filters_run(codec):
+    """For some time after power-up the switch waits, and the filters then start with the buffer
+    that was not written. Both buffers are written so that the filter is not lost. Found on
+    hardware."""
+    codec.dac_enabled = True
+    codec.i2c_device.filters_running = False
+    codec.i2c_device.log.clear()
+    codec.dac_filter = FILTER
+    for page in DAC_PAGES:
+        assert biquad(codec, page, 1) == FILTER_REGISTERS
+    assert [page for page, _, _ in coefficient_writes(codec) if page in {44, 62}] == [44, 62, 44]
+    assert register(codec, 44, 1) & 0b001  # The switch is left for when the filters start
 
 
 def test_filter_while_running_without_adaptive_filtering(codec):
@@ -747,13 +766,13 @@ def test_batch_nested_and_after_error(codec):
 
 def test_batch_longer_than_buffer(codec):
     """A run of registers longer than the buffer is sent in parts."""
-    codec._page = 44
+    codec._page = 46
     codec.i2c_device.log.clear()
     with codec._batch:
         for address in range(1, 128):
             write(codec, address, address)
-    assert transactions(codec) == [(44, 1, 120), (44, 121, 7)]
-    assert all(register(codec, 44, address) == address for address in range(1, 128))
+    assert transactions(codec) == [(46, 1, 120), (46, 121, 7)]
+    assert all(register(codec, 46, address) == address for address in range(1, 128))
 
 
 def test_changed_biquad_is_one_write_per_channel_and_buffer(codec):

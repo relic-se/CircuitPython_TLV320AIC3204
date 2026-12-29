@@ -33,3 +33,12 @@ Utilize the DAC and ADC simultaneously with the help of the `PIO I2S library <ht
 .. literalinclude:: ../examples/tlv320aic3204_bidirectional.py
     :caption: examples/tlv320aic3204_bidirectional.py
     :linenos:
+
+Filter
+------
+
+Use the biquad filters of the codec with `synthio.Biquad`. Plays a sawtooth wave through the line output with a low-pass filter that is swept by an LFO. The filter runs in the codec, so it does not take any processing time of the microcontroller.
+
+.. literalinclude:: ../examples/tlv320aic3204_filter.py
+    :caption: examples/tlv320aic3204_filter.py
+    :linenos:
