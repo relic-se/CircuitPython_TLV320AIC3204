@@ -299,9 +299,10 @@ DAC_PAGES = (44, 62)
 ADC_PAGES = (8, 26)
 
 
-FILTER = (0.25, 0.5, 0.25, -0.5, 0.125)
+# Coefficients are given as (a1, a2, b0, b1, b2)
+FILTER = (-0.5, 0.125, 0.25, 0.5, 0.25)
 FILTER_REGISTERS = [0.25, 0.25, 0.25, 0.25, -0.125]
-PASS_THROUGH = (1.0, 0.0, 0.0, 0.0, 0.0)
+PASS_THROUGH = (0.0, 0.0, 1.0, 0.0, 0.0)
 
 
 def count_writes(codec, monkeypatch):
@@ -341,7 +342,7 @@ def test_dac_filter_list(codec):
 
 def test_dac_filter_crosses_page(codec):
     """Biquad F of the left channel ends with C30, the first coefficient of the next page."""
-    codec.dac_filter = (None, None, None, None, None, (0.5, 0.0, 0.0, 0.0, -0.75))
+    codec.dac_filter = (None, None, None, None, None, (0.0, -0.75, 0.5, 0.0, 0.0))
     assert coefficient(codec, 44, 26) == 0x400000
     assert coefficient(codec, 44, 30) == 0x600000
     assert register(codec, 45, 8) == 0x60
@@ -357,7 +358,7 @@ def test_dac_filter_none_passes_through(codec):
 
 
 def test_dac_filter_a0(codec):
-    codec.dac_filter = (0.5, 1.0, 0.5, 2.0, -1.0, 0.25)
+    codec.dac_filter = (2.0, -1.0, 0.25, 0.5, 1.0, 0.5)
     assert biquad(codec, 44, 1) == FILTER_REGISTERS
 
 
@@ -504,7 +505,7 @@ def test_default_processing_blocks(codec):
 def test_adc_filter_processing_block(codec):
     with pytest.raises(ValueError):
         codec.adc_filter = [None] * 6  # PRB_R2 has biquads A to E
-    codec.adc_filter = [None, None, None, None, (0.5, 0.0, 0.0, 0.0, 0.0)]
+    codec.adc_filter = [None, None, None, None, (0.0, 0.0, 0.5, 0.0, 0.0)]
     for page in ADC_PAGES:
         assert coefficient(codec, page, 27) == 0x400000  # Biquad E of the left channel
         assert coefficient(codec, page, 59) == 0x400000  # Biquad E of the right channel
@@ -518,7 +519,7 @@ def test_filter_while_running(codec):
     """The buffers are switched and written twice. The stand-in never completes the switch."""
     assert register(codec, 44, 1) & 0b100  # Adaptive filtering enabled at start-up
     codec.dac_enabled = True
-    codec.dac_filter = (0.5, 0.0, 0.0, 0.0, 0.0)
+    codec.dac_filter = (0.0, 0.0, 0.5, 0.0, 0.0)
     assert coefficient(codec, 44, 1) == 0x400000
     assert register(codec, 44, 1) & 0b001
 
@@ -545,8 +546,7 @@ def test_dac_filter_firmware_coefficients(codec):
     class FirmwareBiquad(Biquad):
         def calculate_coefficients(self, sample_rate):
             self.sample_rate = sample_rate
-            b0, b1, b2, a1, a2 = FILTER
-            return (a1, a2, b0, b1, b2)  # synthio gives the denominator first
+            return FILTER
 
     codec.sample_rate = 32000
     firmware_biquad = FirmwareBiquad(FilterMode.LOW_PASS, 1000)
