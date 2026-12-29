@@ -545,7 +545,8 @@ def test_dac_filter_firmware_coefficients(codec):
     class FirmwareBiquad(Biquad):
         def calculate_coefficients(self, sample_rate):
             self.sample_rate = sample_rate
-            return FILTER
+            b0, b1, b2, a1, a2 = FILTER
+            return (a1, a2, b0, b1, b2)  # synthio gives the denominator first
 
     codec.sample_rate = 32000
     firmware_biquad = FirmwareBiquad(FilterMode.LOW_PASS, 1000)

@@ -571,8 +571,10 @@ def _biquad_coefficients(biquad, sample_rate: int) -> tuple:  # noqa: PLR0912, P
         raise ValueError("Need 5 (b0, b1, b2, a1, a2) or 6 (b0, b1, b2, a0, a1, a2) coefficients")
 
     if hasattr(biquad, "calculate_coefficients"):
-        # Newer versions of CircuitPython evaluate the filter for any sample rate
-        return tuple(biquad.calculate_coefficients(sample_rate))
+        # Newer versions of CircuitPython evaluate the filter for any sample rate, with the
+        # denominator first
+        a1, a2, b0, b1, b2 = biquad.calculate_coefficients(sample_rate)
+        return (b0, b1, b2, a1, a2)
 
     import synthio  # noqa: PLC0415
 
