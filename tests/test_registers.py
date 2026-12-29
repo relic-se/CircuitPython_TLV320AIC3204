@@ -638,4 +638,3 @@ def test_filter_makeup_without_log10(codec, monkeypatch):
     monkeypatch.delattr(relic_tlv320aic3204.math, "log10")
     codec.dac_filter = Biquad(FilterMode.HIGH_SHELF, 3000, A=10 ** (12 / 40))
     assert codec._dac_filter_gain == -10.5
-
