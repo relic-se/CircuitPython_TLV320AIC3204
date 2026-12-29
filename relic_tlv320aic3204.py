@@ -554,6 +554,20 @@ def _block_value(value) -> float:
     return float(value.value)
 
 
+def _given_coefficients(values) -> tuple:
+    """The coefficients ``(b0, b1, b2, a1, a2)`` of a filter that was given as its coefficients,
+    which have the denominator first like those of synthio: ``(a1, a2, b0, b1, b2)`` or
+    ``(a0, a1, a2, b0, b1, b2)``.
+    """
+    if len(values) == 5:
+        a1, a2, b0, b1, b2 = (float(x) for x in values)
+        return (b0, b1, b2, a1, a2)
+    if len(values) == 6:
+        a0, a1, a2, b0, b1, b2 = (float(x) for x in values)
+        return (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+    raise ValueError("Need 5 (a1, a2, b0, b1, b2) or 6 (a0, a1, a2, b0, b1, b2) coefficients")
+
+
 def _biquad_coefficients(biquad, sample_rate: int) -> tuple:  # noqa: PLR0912, PLR0914
     """The coefficients ``(b0, b1, b2, a1, a2)`` of a biquad filter, normalized so that a0 is 1.
     A `synthio.Biquad` is evaluated with the same formulas as synthio (the Audio EQ Cookbook) at
@@ -563,16 +577,13 @@ def _biquad_coefficients(biquad, sample_rate: int) -> tuple:  # noqa: PLR0912, P
         return (1.0, 0.0, 0.0, 0.0, 0.0)
 
     if isinstance(biquad, (tuple, list)):
-        if len(biquad) == 5:
-            return tuple(float(x) for x in biquad)
-        if len(biquad) == 6:
-            b0, b1, b2, a0, a1, a2 = (float(x) for x in biquad)
-            return (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
-        raise ValueError("Need 5 (b0, b1, b2, a1, a2) or 6 (b0, b1, b2, a0, a1, a2) coefficients")
+        return _given_coefficients(biquad)
 
     if hasattr(biquad, "calculate_coefficients"):
-        # Newer versions of CircuitPython evaluate the filter for any sample rate
-        return tuple(biquad.calculate_coefficients(sample_rate))
+        # Newer versions of CircuitPython evaluate the filter for any sample rate, also with the
+        # denominator first
+        a1, a2, b0, b1, b2 = biquad.calculate_coefficients(sample_rate)
+        return (b0, b1, b2, a1, a2)
 
     import synthio  # noqa: PLC0415
 
@@ -1340,7 +1351,8 @@ class TLV320AIC3204:  # noqa: PLR0904
         otherwise the driver evaluates the filter with the same formulas.
 
         Instead of a `synthio.Biquad`, a filter may be given as its coefficients: a tuple of
-        ``(b0, b1, b2, a1, a2)`` normalized so that a0 is 1, or ``(b0, b1, b2, a0, a1, a2)``.
+        ``(a1, a2, b0, b1, b2)`` normalized so that a0 is 1, or ``(a0, a1, a2, b0, b1, b2)``. This
+        is the order of ``synthio.Biquad.calculate_coefficients()``, with the denominator first.
 
         The coefficients of the codec are limited to -1.0 to 1.0, so a filter with larger
         coefficients, such as a high shelf boost, is attenuated to fit. The attenuation is added
