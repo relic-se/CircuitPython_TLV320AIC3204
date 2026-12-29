@@ -580,11 +580,16 @@ def _biquad_coefficients(biquad, sample_rate: int) -> tuple:  # noqa: PLR0912, P
     mode = biquad.mode
     frequency = _block_value(biquad.frequency)
     q = _block_value(biquad.Q)
-    a = 1.0 if biquad.A is None else _block_value(biquad.A)
+    # Only the peaking and shelving filters have a gain. synthio reports an A that was not given
+    # as 0, so it is not read for the other modes.
+    has_gain = mode in (modes.PEAKING_EQ, modes.LOW_SHELF, modes.HIGH_SHELF)  # noqa: PLR6201
+    a = _block_value(biquad.A) if has_gain else 1.0
     if not 0 < frequency < sample_rate / 2:
         raise ValueError("Biquad frequency must be between 0 Hz and half of the sample rate")
-    if q <= 0 or a <= 0:
-        raise ValueError("Biquad Q and A must be greater than 0")
+    if q <= 0:
+        raise ValueError("Biquad Q must be greater than 0")
+    if a <= 0:
+        raise ValueError("Biquad A must be greater than 0 for a peaking or shelving filter")
 
     w0 = 2 * math.pi * frequency / sample_rate
     sin_w0 = math.sin(w0)
@@ -646,7 +651,8 @@ def _biquad_registers(coefficients: tuple) -> tuple:
     b0, b1, b2, a1, a2 = coefficients
     numerator = (b0, b1 / 2, b2)
     peak = max(abs(x) for x in numerator)
-    gain = 0.0 if peak <= 1.0 else -math.ceil(40 * math.log10(peak)) / 2
+    # 40 * log10(peak), without math.log10 which CircuitPython does not provide on every board
+    gain = 0.0 if peak <= 1.0 else -math.ceil(40 * math.log(peak) / math.log(10)) / 2
     scale = 10 ** (gain / 20)
     values = tuple(_fixed_point(x * scale) for x in numerator)
     values += (_fixed_point(-a1 / 2), _fixed_point(-a2))

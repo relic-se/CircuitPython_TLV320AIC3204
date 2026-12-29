@@ -74,13 +74,14 @@ _module("adafruit_bus_device.spi_device", SPIDevice=object)
 
 
 class Biquad:
-    """Stands in for ``synthio.Biquad``, which only holds the settings of a filter."""
+    """Stands in for ``synthio.Biquad``, which only holds the settings of a filter. Like synthio,
+    it reports an ``A`` that was not given as 0."""
 
     def __init__(self, mode, frequency, Q=0.7071067811865475, A=None):  # noqa: N803
         self.mode = mode
         self.frequency = frequency
         self.Q = Q
-        self.A = A
+        self.A = 0.0 if A is None else A
 
 
 FilterMode = types.SimpleNamespace(
@@ -617,3 +618,24 @@ def test_reset_clears_filters(codec):
     assert codec.dac_filter is None
     assert codec._dac_filter_gain == 0.0
     assert codec.dac_volume == 0.0
+
+
+@pytest.mark.parametrize("mode", ["LOW_PASS", "HIGH_PASS", "BAND_PASS", "NOTCH"])
+def test_filter_without_gain_ignores_a(codec, mode):
+    """synthio reports A as 0 for a filter that was made without one. Found on hardware."""
+    codec.dac_filter = Biquad(getattr(FilterMode, mode), 1000)
+    assert biquad(codec, 44, 1) != (0x7FFFFF, 0, 0, 0, 0)
+
+
+@pytest.mark.parametrize("mode", ["PEAKING_EQ", "LOW_SHELF", "HIGH_SHELF"])
+def test_filter_with_gain_needs_a(codec, mode):
+    with pytest.raises(ValueError, match="A must be greater than 0"):
+        codec.dac_filter = Biquad(getattr(FilterMode, mode), 1000)
+
+
+def test_filter_makeup_without_log10(codec, monkeypatch):
+    """CircuitPython does not provide math.log10 on every board. Found on hardware."""
+    monkeypatch.delattr(relic_tlv320aic3204.math, "log10")
+    codec.dac_filter = Biquad(FilterMode.HIGH_SHELF, 3000, A=10 ** (12 / 40))
+    assert codec._dac_filter_gain == -10.5
+
