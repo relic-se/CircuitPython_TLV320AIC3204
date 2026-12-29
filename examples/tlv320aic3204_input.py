@@ -4,14 +4,17 @@
 # SPDX-License-Identifier: Unlicense
 
 import board
+import busio
 import pio_i2s
 import ulab.numpy as np
 
 import relic_tlv320aic3204
 
 # Initialize codec
+# The codec supports I2C fast mode. 400 kHz shortens every change made to the codec.
+i2c = busio.I2C(board.SCL, board.SDA, frequency=400_000)
 codec = relic_tlv320aic3204.TLV320AIC3204(
-    i2c=board.STEMMA_I2C(),
+    i2c=i2c,
     mclk=board.GP17,
     rst=board.GP16,
 )  # defaults to 16 bit, 44.1khz sample rate

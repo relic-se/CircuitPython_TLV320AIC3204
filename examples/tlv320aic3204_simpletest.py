@@ -10,12 +10,15 @@ import time
 import audiobusio
 import audiocore
 import board
+import busio
 
 from relic_tlv320aic3204 import TLV320AIC3204
 
 # Initialize codec
+# The codec supports I2C fast mode. 400 kHz shortens every change made to the codec.
+i2c = busio.I2C(board.SCL, board.SDA, frequency=400_000)
 codec = TLV320AIC3204(
-    i2c=board.STEMMA_I2C(), mclk=board.GP17, rst=board.GP16
+    i2c=i2c, mclk=board.GP17, rst=board.GP16
 )  # defaults to 16 bit, 44.1khz sample rate
 audio = audiobusio.I2SOut(board.GP18, board.GP19, board.GP20)
 
