@@ -19,6 +19,14 @@ Implementation Notes
   https://circuitpython.org/downloads
 * Adafruit's Bus Device library: https://github.com/adafruit/Adafruit_CircuitPython_BusDevice
 * Adafruit's Register library: https://github.com/adafruit/Adafruit_CircuitPython_Register
+
+**I2C Speed:**
+
+The codec supports the standard mode (100 kHz) and the fast mode (400 kHz) of I2C, and 400 kHz is
+its limit. ``board.I2C()`` and ``busio.I2C`` run at 100 kHz unless told otherwise. Create the bus
+with ``busio.I2C(scl, sda, frequency=400_000)`` where the other devices on it allow, as the time
+of most changes to the codec is spent on the bus. It matters most for filters that change over
+time: changing a biquad takes about half as long at 400 kHz.
 """
 
 import math
@@ -109,6 +117,7 @@ _REG_ADAPTIVE_FILTERING = const(0x01)
 # Coefficient memory. Each 24-bit coefficient Cn is stored MSB first in registers 8 + 4 * (n % 30)
 # onward of page (first page) + n // 30. See the TLV320AIC3204 Application Reference Guide
 # (SLAA557).
+_BATCH_SIZE = const(120)  # The most registers sent in one write: 8 to 127, a page of coefficients
 _ADC_COEFFICIENT_PAGES = (8, 26)  # Buffer A, Buffer B
 _DAC_COEFFICIENT_PAGES = (44, 62)  # Buffer A, Buffer B
 _ADC_BIQUAD_COEFFICIENT = (7, 39)  # N0 of biquad A of the left and right channels (Table 2-9)
@@ -487,6 +496,8 @@ class _PagedRWBits(RWBits):
         super().__init__(num_bits, register_address, lowest_bit, register_width, lsb_first, signed)
         self._page = page
         self._value_mask = (1 << num_bits) - 1
+        # A field that fills its register is written without reading the register first
+        self._register = register_address if num_bits == 8 and register_width == 1 else None
 
     def __get__(
         self, obj: Optional[I2CDeviceDriver], objtype: Optional[Type[I2CDeviceDriver]] = None
@@ -499,7 +510,12 @@ class _PagedRWBits(RWBits):
         # RWBits does not limit the value to the bits of the field. A negative value has all of its
         # upper bits set and would set the other bits of the register with it, so it is written as
         # its two's complement within the field.
-        super().__set__(obj, int(value) & self._value_mask)
+        value = int(value) & self._value_mask
+        if self._register is None:
+            super().__set__(obj, value)
+        else:
+            with obj.i2c_device as i2c:
+                i2c.write(bytes((self._register, value)))
 
 
 class _PageRegister:
@@ -517,6 +533,123 @@ class _PageRegister:
             with obj.i2c_device as i2c:
                 i2c.write(bytes((_REG_PAGE, value)))
             obj._page_cache = value
+
+
+class _BatchDevice:
+    """Stands in for the I2C device during a batch of register writes. The codec moves on to the
+    next register after each byte of a write, so writes to registers that follow one another are
+    collected here and sent as a single write. This keeps track of the registers that are waiting:
+
+    - A write to the register after the last one, or to one that is already waiting, joins them.
+    - Any other write, and selecting another page, sends what is waiting first.
+    - Reading a register that is waiting gives the value that will be written, so a field can be
+      changed in a register without sending it in between. Other reads go to the codec.
+    """
+
+    def __init__(self):
+        self.device = None
+        self._buffer = bytearray(_BATCH_SIZE + 1)  # The first register, then the values
+        self._length = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def flush(self) -> None:
+        """Send the writes that are waiting."""
+        length = self._length
+        if length:
+            self._length = 0
+            with self.device as i2c:
+                i2c.write(self._buffer, end=length + 1)
+
+    def write(self, buffer, *, start: int = 0, end: int = None) -> None:
+        if end is None:
+            end = len(buffer)
+        register = buffer[start]
+        count = end - start - 1
+        if register == _REG_PAGE or count > _BATCH_SIZE:
+            # The registers that are waiting are of the page that was selected for them
+            self.flush()
+            with self.device as i2c:
+                i2c.write(buffer, start=start, end=end)
+            return
+
+        offset = register - self._buffer[0]
+        if not (self._length and 0 <= offset <= self._length and offset + count <= _BATCH_SIZE):
+            self.flush()
+            self._buffer[0] = register
+            offset = 0
+        self._buffer[1 + offset : 1 + offset + count] = buffer[start + 1 : end]
+        self._length = max(self._length, offset + count)
+
+    def write_then_readinto(  # noqa: PLR0913
+        self,
+        out_buffer,
+        in_buffer,
+        *,
+        out_start: int = 0,
+        out_end: int = None,
+        in_start: int = 0,
+        in_end: int = None,
+    ) -> None:
+        if out_end is None:
+            out_end = len(out_buffer)
+        if in_end is None:
+            in_end = len(in_buffer)
+        if self._length:
+            offset = out_buffer[out_start] - self._buffer[0]
+            count = in_end - in_start
+            if out_end - out_start != 1:
+                self.flush()
+            elif 0 <= offset and offset + count <= self._length:
+                in_buffer[in_start:in_end] = self._buffer[1 + offset : 1 + offset + count]
+                return
+            elif offset < self._length and offset + count > 0:
+                self.flush()  # Some of the registers are waiting and some are not
+        with self.device as i2c:
+            i2c.write_then_readinto(
+                out_buffer,
+                in_buffer,
+                out_start=out_start,
+                out_end=out_end,
+                in_start=in_start,
+                in_end=in_end,
+            )
+
+    def readinto(self, buffer, *, start: int = 0, end: int = None) -> None:
+        self.flush()
+        with self.device as i2c:
+            i2c.readinto(buffer, start=start, end=len(buffer) if end is None else end)
+
+
+class _Batch:
+    """Collects the register writes made within ``with codec._batch:`` into as few I2C writes as
+    their order allows. See `_BatchDevice`. The writes are sent when the batch ends at the latest,
+    so a batch must not hold a delay that waits for one of them to take effect. Batches can be
+    nested, and the outermost one sends the writes.
+    """
+
+    def __init__(self, codec):
+        self._codec = codec
+        self._device = _BatchDevice()
+        self._depth = 0
+
+    def __enter__(self):
+        if not self._depth:
+            self._device.device = self._codec.i2c_device
+            self._codec.i2c_device = self._device
+        self._depth += 1
+        return self
+
+    def __exit__(self, *args):
+        self._depth -= 1
+        if not self._depth:
+            self._codec.i2c_device = self._device.device
+            self._device.flush()
+        return False
 
 
 class _PagedVolumeRWBits(_PagedRWBits):
@@ -635,6 +768,22 @@ def _biquad_coefficients(biquad, sample_rate: int) -> tuple:  # noqa: PLR0912, P
     return (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
 
 
+def _biquad_settings(biquad, sample_rate: int) -> tuple:
+    """What the coefficients of a filter are calculated from, to tell when they have changed."""
+    if biquad is None:
+        return (None,)
+    if isinstance(biquad, (tuple, list)):
+        return tuple(biquad)
+    a = biquad.A
+    return (
+        biquad,
+        sample_rate,
+        _block_value(biquad.frequency),
+        _block_value(biquad.Q),
+        0.0 if a is None else _block_value(a),
+    )
+
+
 def _filter_list(value) -> tuple:
     """The filters of a value assigned to a filter of the codec: `None`, a filter, or a list or
     tuple of filters. A filter given as a tuple of coefficients is not a list of filters.
@@ -693,7 +842,8 @@ class TLV320AIC3204:  # noqa: PLR0904
         will be configured according to Figure 21 of the datasheet with 3.3V power to LDOIN for
         high performance operation.
 
-        :param i2c: The I2C bus the device is connected to.
+        :param i2c: The I2C bus the device is connected to. The codec supports up to 400 kHz,
+            which is recommended. See the implementation notes.
         :param mclk: The main clock pin. If provided, it will be driven at ``mclk_frequency`` and
             used as the clock source of the codec instead of the bit clock. The I2S bus must be
             clocked from the same source as this pin or samples will be dropped or repeated.
@@ -721,6 +871,7 @@ class TLV320AIC3204:  # noqa: PLR0904
             self._reset = None
 
         self.i2c_device: I2CDevice = I2CDevice(i2c, address)
+        self._batch = _Batch(self)
 
         if mclk_multiplier is not None:
             if mclk is None:
@@ -791,7 +942,11 @@ class TLV320AIC3204:  # noqa: PLR0904
         # The filters return to passing audio through unfiltered
         self._dac_filter = self._adc_filter = None
         self._dac_filter_values = self._adc_filter_values = None
+        self._dac_filter_cache = self._adc_filter_cache = None
         self._dac_filter_gain = self._adc_filter_gain = 0.0
+
+        # The processing blocks return to PRB_P1 and PRB_R1
+        self._dac_block = self._adc_block = 1
 
         # The volumes return to 0 dB
         self._left_dac_volume_setting = self._right_dac_volume_setting = 0.0
@@ -857,8 +1012,8 @@ class TLV320AIC3204:  # noqa: PLR0904
 
     @_pll_d.setter
     def _pll_d(self, value: int) -> None:
-        self._pll_d_lsb = value & 0xFF
         self._pll_d_msb = (value >> 8) & 0x3F
+        self._pll_d_lsb = value & 0xFF
 
     _pll_clkin: int = _PagedRWBits(0, 2, _REG_CLOCK_1, 2)
 
@@ -881,8 +1036,8 @@ class TLV320AIC3204:  # noqa: PLR0904
 
     @_dac_osr.setter
     def _dac_osr(self, value: int) -> None:
-        self._dac_osr_lsb = value & 0xFF
         self._dac_osr_msb = (value >> 8) & 0x03
+        self._dac_osr_lsb = value & 0xFF
 
     _nadc_enabled: bool = _PagedRWBit(0, _REG_NADC, 7)
 
@@ -948,14 +1103,17 @@ class TLV320AIC3204:  # noqa: PLR0904
             # Set mux to route MCLK to CODEC_CLKIN and leave the PLL powered down
             self._codec_clkin = _CODEC_CLKIN_MCLK
         else:
-            # Set PLL clock scaling registers
-            self._pll_p = p
-            self._pll_r = r
-            self._pll_j = j
-            self._pll_d = d
+            # The registers of each batch follow one another and are written in ascending order, so
+            # that each batch is a single write
+            with self._batch:
+                # Set mux for PLL input clock source (PLL_CLKIN)
+                self._pll_clkin = _PLL_CLKIN_BCLK if self._mclk is None else _PLL_CLKIN_MCLK
 
-            # Set mux for PLL input clock source (PLL_CLKIN)
-            self._pll_clkin = _PLL_CLKIN_BCLK if self._mclk is None else _PLL_CLKIN_MCLK
+                # Set PLL clock scaling registers
+                self._pll_p = p
+                self._pll_r = r
+                self._pll_j = j
+                self._pll_d = d
 
             # Power up  PLL and wait briefly for PLL lock
             self._pll_enabled = True
@@ -965,17 +1123,19 @@ class TLV320AIC3204:  # noqa: PLR0904
             self._codec_clkin = _CODEC_CLKIN_PLL
 
         # Configure codec clock dividers for oversampling and DSP
-        self._ndac = ndac
-        self._ndac_enabled = True
-        self._mdac = mdac
-        self._mdac_enabled = True
-        self._dac_osr = dosr
+        with self._batch:
+            self._ndac = ndac
+            self._ndac_enabled = True
+            self._mdac = mdac
+            self._mdac_enabled = True
+            self._dac_osr = dosr
 
-        self._nadc = nadc
-        self._nadc_enabled = True
-        self._madc = madc
-        self._madc_enabled = True
-        self._adc_osr = aosr
+        with self._batch:
+            self._nadc = nadc
+            self._nadc_enabled = True
+            self._madc = madc
+            self._madc_enabled = True
+            self._adc_osr = aosr
 
     def _check_processing_block(  # noqa: PLR6301
         self, adc: bool, block: int, multiplier: int, osr: int
@@ -1030,12 +1190,13 @@ class TLV320AIC3204:  # noqa: PLR0904
 
         :default: 3 (PRB_P3)
         """
-        return self._dac_processing_block
+        return self._dac_block
 
     @dac_processing_block.setter
     def dac_processing_block(self, value: int) -> None:
         self._check_processing_block(False, value, self._mdac or 128, self._dac_osr or 1024)
         self._dac_processing_block = value
+        self._dac_block = value
 
     left_dac_enabled: bool = _PagedRWBit(0, _REG_DAC_CHANNEL_1, 7)
     """The power state of the left channel of the DAC. Must be enabled to use either the left
@@ -1162,18 +1323,22 @@ class TLV320AIC3204:  # noqa: PLR0904
 
     @dac_volume.setter
     def dac_volume(self, value: float) -> None:
-        self.left_dac_volume = value
-        self.right_dac_volume = value
+        self._left_dac_volume_setting = self._right_dac_volume_setting = (
+            min(max(round(value * 2), -127), 48) / 2
+        )
+        self._write_dac_volume()
 
     def _write_dac_volume(self) -> None:
         # The filter gain is 0 or less in steps of 0.5 dB, so it is made up exactly where in range
         makeup = round(-self._dac_filter_gain * 2)
-        self._left_dac_volume = min(
-            max(round(self._left_dac_volume_setting * 2) + makeup, -127), 48
-        )
-        self._right_dac_volume = min(
-            max(round(self._right_dac_volume_setting * 2) + makeup, -127), 48
-        )
+        # The registers follow one another, so both channels change in the same write
+        with self._batch:
+            self._left_dac_volume = min(
+                max(round(self._left_dac_volume_setting * 2) + makeup, -127), 48
+            )
+            self._right_dac_volume = min(
+                max(round(self._right_dac_volume_setting * 2) + makeup, -127), 48
+            )
 
     # ADC
 
@@ -1198,12 +1363,13 @@ class TLV320AIC3204:  # noqa: PLR0904
 
         :default: 2 (PRB_R2)
         """
-        return self._adc_processing_block
+        return self._adc_block
 
     @adc_processing_block.setter
     def adc_processing_block(self, value: int) -> None:
         self._check_processing_block(True, value, self._madc or 128, self._adc_osr)
         self._adc_processing_block = value
+        self._adc_block = value
 
     left_adc_enabled: bool = _PagedRWBit(0, _REG_ADC_CHANNEL_1, 7)
     """The power state of the left channel of the ADC. Also depends on
@@ -1307,16 +1473,22 @@ class TLV320AIC3204:  # noqa: PLR0904
 
     @adc_volume.setter
     def adc_volume(self, value: float) -> None:
-        self.left_adc_volume = value
-        self.right_adc_volume = value
+        self._left_adc_volume_setting = self._right_adc_volume_setting = (
+            min(max(round(value * 2), -24), 40) / 2
+        )
+        self._write_adc_volume()
 
     def _write_adc_volume(self) -> None:
         # The filter gain is 0 or less in steps of 0.5 dB, so it is made up exactly where in range
         makeup = round(-self._adc_filter_gain * 2)
-        self._left_adc_volume = min(max(round(self._left_adc_volume_setting * 2) + makeup, -24), 40)
-        self._right_adc_volume = min(
-            max(round(self._right_adc_volume_setting * 2) + makeup, -24), 40
-        )
+        # The registers follow one another, so both channels change in the same write
+        with self._batch:
+            self._left_adc_volume = min(
+                max(round(self._left_adc_volume_setting * 2) + makeup, -24), 40
+            )
+            self._right_adc_volume = min(
+                max(round(self._right_adc_volume_setting * 2) + makeup, -24), 40
+            )
 
     # Biquad Filters
 
@@ -1329,9 +1501,11 @@ class TLV320AIC3204:  # noqa: PLR0904
     # processing block they were written for, and the gain applied to fit the filter
     _adc_filter = None
     _adc_filter_values = None
+    _adc_filter_cache = None
     _adc_filter_gain = 0.0
     _dac_filter = None
     _dac_filter_values = None
+    _dac_filter_cache = None
     _dac_filter_gain = 0.0
 
     @property
@@ -1390,6 +1564,9 @@ class TLV320AIC3204:  # noqa: PLR0904
         of each `synthio.Biquad` of :attr:`dac_filter` and :attr:`adc_filter`, and the
         :attr:`sample_rate`. Call this regularly, such as in the main loop, for filters that change
         over time. Only coefficients that changed are written to the codec.
+
+        A call that changes nothing does not use the I2C bus. A change is written over I2C, which
+        takes about half as long with the bus at 400 kHz as at 100 kHz.
         """
         if self._dac_filter is not None:
             self._write_filter(False, self._dac_filter)
@@ -1416,16 +1593,10 @@ class TLV320AIC3204:  # noqa: PLR0904
                 f"The {name} processing block {block} has {count} biquads, got {len(filters)}"
             )
 
-        values = []
-        gain = 0.0
-        sample_rate = self.sample_rate
-        for i in range(count):
-            biquad = filters[i] if i < len(filters) else None
-            biquad_values, biquad_gain = _biquad_registers(
-                _biquad_coefficients(biquad, sample_rate)
-            )
-            values.extend(biquad_values)
-            gain += biquad_gain
+        cache = getattr(self, prefix + "_filter_cache")
+        if cache is None or len(cache) != count:
+            cache = [None] * count
+        values, gain = self._calculate_filters(filters, cache)
 
         # Write only the coefficients that differ from what the codec holds
         written = getattr(self, prefix + "_filter_values")
@@ -1452,6 +1623,26 @@ class TLV320AIC3204:  # noqa: PLR0904
 
         setattr(self, prefix + "_filter", value)
         setattr(self, prefix + "_filter_values", (block, values))
+        setattr(self, prefix + "_filter_cache", cache)
+
+    def _calculate_filters(self, filters: tuple, cache: list) -> tuple:
+        """The register values of the biquads and the gain that was applied to fit them. ``cache``
+        holds the settings each biquad was last calculated from with the result, so that a biquad
+        is only calculated again when its settings change.
+        """
+        values = []
+        gain = 0.0
+        sample_rate = self.sample_rate
+        for i in range(len(cache)):
+            biquad = filters[i] if i < len(filters) else None
+            settings = _biquad_settings(biquad, sample_rate)
+            cached = cache[i]
+            if cached is None or cached[0] != settings:
+                cached = (settings,) + _biquad_registers(_biquad_coefficients(biquad, sample_rate))
+                cache[i] = cached
+            values.extend(cached[1])
+            gain += cached[2]
+        return values, gain
 
     def _set_filter_gain(self, adc: bool, gain: float) -> None:
         if adc:
@@ -1492,11 +1683,27 @@ class TLV320AIC3204:  # noqa: PLR0904
         self._write_coefficients(pages[0], coefficients)
 
     def _write_coefficients(self, page: int, coefficients: list) -> None:
+        # A coefficient is 3 registers followed by a reserved one, which is written as 0 so that
+        # coefficients that follow one another are sent in a single write. This is the same as a
+        # batch does, without its work for each write, as updating filters is time critical.
+        run = None
+        following = None
         for number, value in coefficients:
-            self._page = page + number // 30
-            register = 8 + (number % 30) * 4
-            with self.i2c_device as i2c:
-                i2c.write(bytes((register, value >> 16, (value >> 8) & 0xFF, value & 0xFF)))
+            if number != following or not number % 30:  # Each page holds 30 coefficients
+                if run is not None:
+                    self._write_run(run_page, run)
+                run_page = page + number // 30
+                run = bytearray((8 + (number % 30) * 4,))
+            run.extend(value.to_bytes(3, "big"))
+            run.append(0)
+            following = number + 1
+        if run is not None:
+            self._write_run(run_page, run)
+
+    def _write_run(self, page: int, run: bytearray) -> None:
+        self._page = page
+        with self.i2c_device as i2c:
+            i2c.write(run)
 
     # Headphone Output
 

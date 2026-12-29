@@ -22,6 +22,8 @@ class FakeCodec:
     def __init__(self, i2c=None, address=None):
         self.page = 0
         self.registers = dict(self.RESET_VALUES)
+        # Every write and read as ("w" or "r", page, first register, number of registers)
+        self.log = []
 
     def __enter__(self):
         return self
@@ -31,6 +33,7 @@ class FakeCodec:
 
     def write(self, buffer, *, start=0, end=None):
         data = bytes(buffer[start:end])
+        self.log.append(("w", self.page, data[0], len(data) - 1))
         for offset, value in enumerate(data[1:]):
             register = data[0] + offset
             if register == 0:
@@ -47,6 +50,7 @@ class FakeCodec:
         register = out_buffer[out_start]
         if in_end is None:
             in_end = len(in_buffer)
+        self.log.append(("r", self.page, register, in_end - in_start))
         for offset, index in enumerate(range(in_start, in_end)):
             if register + offset == 0:
                 in_buffer[index] = self.page
@@ -272,6 +276,7 @@ def test_sample_rate_keeps_processing_blocks_within_budget(monkeypatch):
     with pytest.raises(ValueError):
         codec.dac_processing_block = 2
     codec.i2c_device.registers[0, 0x3C] = 2  # PRB_P2 with resource class 12, set behind the check
+    codec._dac_block = 2
     with pytest.raises(ValueError, match="PRB_P2"):
         codec.sample_rate = 48000
     assert codec.sample_rate == 44100
@@ -639,3 +644,201 @@ def test_filter_makeup_without_log10(codec, monkeypatch):
     monkeypatch.delattr(relic_tlv320aic3204.math, "log10")
     codec.dac_filter = Biquad(FilterMode.HIGH_SHELF, 3000, A=10 ** (12 / 40))
     assert codec._dac_filter_gain == -10.5
+
+
+def transactions(codec, kind="w"):
+    """The writes (or reads) since the log was cleared, without the page selects."""
+    device = getattr(codec.i2c_device, "device", codec.i2c_device)  # Also within a batch
+    return [entry[1:] for entry in device.log if entry[0] == kind and entry[2] != 0]
+
+
+def coefficient_writes(codec):
+    """The writes to the coefficients, which begin at register 8 of their pages."""
+    return [entry for entry in transactions(codec) if entry[0] >= 8 and entry[1] >= 8]
+
+
+def write(codec, address, *values):
+    with codec.i2c_device as i2c:
+        i2c.write(bytes((address, *values)))
+
+
+def test_batch_joins_writes_that_follow(codec):
+    """Writes to registers that follow one another are sent as one write when the batch ends."""
+    device = codec.i2c_device
+    codec._page = 44
+    device.log.clear()
+    with codec._batch:
+        write(codec, 12, 1, 2, 3, 0)
+        write(codec, 16, 4, 5, 6, 0)
+        write(codec, 20, 7)
+        assert not device.log
+    assert codec.i2c_device is device
+    assert device.log == [("w", 44, 12, 9)]
+    assert [register(codec, 44, 12 + i) for i in range(9)] == [1, 2, 3, 0, 4, 5, 6, 0, 7]
+
+
+def test_batch_splits_writes_that_do_not_follow(codec):
+    codec._page = 44
+    codec.i2c_device.log.clear()
+    with codec._batch:
+        write(codec, 12, 1)
+        write(codec, 14, 2)  # Skips a register
+        write(codec, 15, 3)
+        write(codec, 10, 4)  # Goes back
+    assert transactions(codec) == [(44, 12, 1), (44, 14, 2), (44, 10, 1)]
+
+
+def test_batch_sends_before_another_page(codec):
+    """Coefficients that continue on the next page begin a new write there."""
+    codec._page = 44
+    codec.i2c_device.log.clear()
+    with codec._batch:
+        write(codec, 124, 1, 2, 3, 0)
+        codec._page = 45
+        write(codec, 8, 4, 5, 6, 0)
+    assert codec.i2c_device.log == [("w", 44, 124, 4), ("w", 44, 0, 1), ("w", 45, 8, 4)]
+    assert register(codec, 44, 124) == 1
+    assert register(codec, 45, 8) == 4
+
+
+def test_batch_reads_waiting_registers(codec):
+    """Fields of a register that is waiting are changed without sending it in between."""
+    codec.i2c_device.log.clear()
+    with codec._batch:
+        codec._ndac = 5
+        codec._ndac_enabled = True
+        assert codec._ndac == 5
+        codec._mdac = 3
+        codec._mdac_enabled = True
+        assert not transactions(codec)
+    assert transactions(codec) == [(0, 0x0B, 2)]
+    assert register(codec, 0, 0x0B) == 0x85
+    assert register(codec, 0, 0x0C) == 0x83
+    # Each register was read once, before its first field was changed
+    assert transactions(codec, "r") == [(0, 0x0B, 1), (0, 0x0C, 1)]
+
+
+def test_batch_overwrites_waiting_register(codec):
+    codec._page = 44
+    codec.i2c_device.log.clear()
+    with codec._batch:
+        write(codec, 12, 1, 2)
+        write(codec, 12, 9)
+    assert transactions(codec) == [(44, 12, 2)]
+    assert register(codec, 44, 12) == 9
+    assert register(codec, 44, 13) == 2
+
+
+def test_batch_nested_and_after_error(codec):
+    """The outermost batch sends the writes, also when it ends with an error."""
+    device = codec.i2c_device
+    codec._page = 44
+    device.log.clear()
+    with pytest.raises(ZeroDivisionError):
+        with codec._batch:
+            write(codec, 12, 1)
+            with codec._batch:
+                write(codec, 13, 2)
+            assert not device.log
+            1 / 0  # noqa: B018
+    assert codec.i2c_device is device
+    assert device.log == [("w", 44, 12, 2)]
+
+
+def test_batch_longer_than_buffer(codec):
+    """A run of registers longer than the buffer is sent in parts."""
+    codec._page = 44
+    codec.i2c_device.log.clear()
+    with codec._batch:
+        for address in range(1, 128):
+            write(codec, address, address)
+    assert transactions(codec) == [(44, 1, 120), (44, 121, 7)]
+    assert all(register(codec, 44, address) == address for address in range(1, 128))
+
+
+def test_changed_biquad_is_one_write_per_channel_and_buffer(codec):
+    lowpass = Biquad(FilterMode.LOW_PASS, 1000)
+    codec.dac_filter = [None, lowpass]
+    lowpass.frequency = 2000
+    codec.i2c_device.log.clear()
+    codec.update()
+    # Biquad B of the left and right channels, 5 coefficients of 4 registers, in both buffers
+    assert coefficient_writes(codec) == [(44, 32, 20), (45, 40, 20), (62, 32, 20), (63, 40, 20)]
+
+
+def test_all_biquads_are_one_write_per_page_and_channel(codec):
+    codec.i2c_device.log.clear()
+    codec.dac_filter = [Biquad(FilterMode.PEAKING_EQ, 500 * (i + 1), A=0.5) for i in range(6)]
+    assert coefficient_writes(codec) == [
+        # Each channel continues on the next page. C31 and C32 lie between the two channels.
+        (44, 12, 116),
+        (45, 8, 4),
+        (45, 20, 108),
+        (46, 8, 12),
+        (62, 12, 116),
+        (63, 8, 4),
+        (63, 20, 108),
+        (64, 8, 12),
+    ]
+
+
+def test_volume_is_one_write(codec):
+    """Both channels of the DAC volume fill their registers, so nothing is read either."""
+    codec.i2c_device.log.clear()
+    codec.dac_volume = -6.0
+    assert codec.i2c_device.log == [("w", 0, 0x41, 2)]
+    assert register(codec, 0, 0x41) == register(codec, 0, 0x42) == 0xF4
+    codec.i2c_device.log.clear()
+    codec.adc_volume = 3.0
+    assert transactions(codec) == [(0, 0x53, 2)]
+    assert register(codec, 0, 0x53) == register(codec, 0, 0x54) == 6
+
+
+def test_sample_rate_batches_clocks(codec):
+    codec.i2c_device.log.clear()
+    codec.sample_rate = 48000
+    writes = transactions(codec)
+    assert (0, 0x04, 5) in writes  # PLL input, P and R, J and D
+    assert (0, 0x0B, 4) in writes  # NDAC, MDAC and DOSR
+    assert (0, 0x12, 3) in writes  # NADC, MADC and AOSR
+    assert [register(codec, 0, address) for address in range(0x04, 0x09)] == [
+        0x07,  # BCLK to the PLL, the PLL to the codec
+        0x91,  # PLL powered, P = 1, R = 1
+        60,
+        0,
+        0,
+    ]
+    assert [register(codec, 0, address) for address in range(0x0B, 0x0F)] == [0x85, 0x83, 0, 128]
+    assert [register(codec, 0, address) for address in range(0x12, 0x15)] == [0x85, 0x83, 128]
+
+
+def test_update_without_changes_does_not_use_the_bus(codec, monkeypatch):
+    lfo = types.SimpleNamespace(value=1000.0)
+    codec.dac_filter = [Biquad(FilterMode.LOW_PASS, lfo), FILTER]
+    codec.adc_filter = Biquad(FilterMode.HIGH_PASS, 100)
+    calculated = []
+    calculate = relic_tlv320aic3204._biquad_coefficients
+
+    def counting(biquad, sample_rate):
+        calculated.append(biquad)
+        return calculate(biquad, sample_rate)
+
+    monkeypatch.setattr(relic_tlv320aic3204, "_biquad_coefficients", counting)
+    codec.i2c_device.log.clear()
+    codec.update()
+    assert not codec.i2c_device.log
+    assert not calculated
+    lfo.value = 1200.0
+    codec.update()
+    assert calculated == [codec.dac_filter[0]]  # Only the biquad that changed is calculated
+
+
+def test_processing_block_is_remembered(codec):
+    codec.dac_processing_block = 1
+    codec.i2c_device.log.clear()
+    assert codec.dac_processing_block == 1
+    assert codec.adc_processing_block == 2
+    assert not codec.i2c_device.log
+    codec.reset()
+    assert codec.dac_processing_block == 1
+    assert codec.adc_processing_block == 1

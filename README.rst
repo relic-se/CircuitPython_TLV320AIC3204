@@ -94,10 +94,13 @@ Usage Example
 
     import audiobusio
     import board
+    import busio
 
     import relic_tlv320aic3204
 
-    codec = relic_tlv320aic3204.TLV320AIC3204(board.I2C())  # defaults to 16 bit, 44.1khz
+    # The codec supports I2C fast mode. 400 kHz shortens every change made to the codec.
+    i2c = busio.I2C(board.SCL, board.SDA, frequency=400_000)
+    codec = relic_tlv320aic3204.TLV320AIC3204(i2c)  # defaults to 16 bit, 44.1khz
 
     # Enable DAC output
     codec.dac_enabled = True
