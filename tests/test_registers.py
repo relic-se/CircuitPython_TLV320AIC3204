@@ -315,15 +315,15 @@ PASS_THROUGH = (0.0, 0.0, 1.0, 0.0, 0.0)
 
 
 def count_writes(codec, monkeypatch):
-    """Counts the coefficients that are written to the codec."""
+    """Counts the coefficients that are written to the codec, as the register they begin at."""
     writes = []
-    write = codec._write_coefficients
+    write = codec._write_run
 
-    def counting(page, coefficients):
-        writes.extend(coefficients)
-        write(page, coefficients)
+    def counting(page, run, length):
+        writes.extend((page, run[0] + n) for n in range(0, length - 1, 4))
+        write(page, run, length)
 
-    monkeypatch.setattr(codec, "_write_coefficients", counting)
+    monkeypatch.setattr(codec, "_write_run", counting)
     return writes
 
 
@@ -838,9 +838,9 @@ def test_update_without_changes_does_not_use_the_bus(codec, monkeypatch):
     calculated = []
     calculate = relic_tlv320aic3204._biquad_coefficients
 
-    def counting(biquad, sample_rate):
+    def counting(biquad, sample_rate, out):
         calculated.append(biquad)
-        return calculate(biquad, sample_rate)
+        calculate(biquad, sample_rate, out)
 
     monkeypatch.setattr(relic_tlv320aic3204, "_biquad_coefficients", counting)
     codec.i2c_device.log.clear()
@@ -861,3 +861,47 @@ def test_processing_block_is_remembered(codec):
     codec.reset()
     assert codec.dac_processing_block == 1
     assert codec.adc_processing_block == 1
+
+
+def test_update_follows_coefficients_in_a_list(codec, monkeypatch):
+    """Coefficients given as a list can be changed in place. An equal filter is not written."""
+    coefficients = list(FILTER)
+    codec.dac_filter = [coefficients]
+    writes = count_writes(codec, monkeypatch)
+    codec.update()
+    codec.dac_filter = [tuple(coefficients)]
+    codec.dac_filter = [coefficients]
+    assert not writes
+    coefficients[2] = 0.5
+    codec.update()
+    assert len(writes) == 5 * 2 * 2
+    assert biquad(codec, 44, 1)[0] == 0.5
+
+
+def test_failed_filter_is_not_written_later(codec, monkeypatch):
+    """After a filter was refused, the driver still knows what the codec holds."""
+    codec.dac_filter = FILTER
+    writes = count_writes(codec, monkeypatch)
+    with pytest.raises(ValueError):
+        codec.dac_filter = [FILTER, Biquad(FilterMode.LOW_PASS, 30000)]
+    with pytest.raises(ValueError):
+        codec.dac_filter = [PASS_THROUGH, (1, 2, 3)]
+    codec.update()
+    assert not writes
+    assert codec.dac_filter == FILTER
+    codec.dac_filter = PASS_THROUGH
+    assert len(writes) == 5 * 2 * 2
+    assert coefficient(codec, 44, 1) == 0x7FFFFF
+
+
+def test_update_does_not_use_the_heap_for_its_state(codec):
+    """The lists that hold the state of the filters are changed in place."""
+    lfo = types.SimpleNamespace(value=1000.0)
+    codec.dac_filter = Biquad(FilterMode.LOW_PASS, lfo)
+    state = codec._dac_filters
+    lists = [id(x) for x in vars(state).values() if isinstance(x, (list, bytearray))]
+    assert len(lists) == 10
+    lfo.value = 2000.0
+    codec.update()
+    assert codec._dac_filters is state
+    assert [id(x) for x in vars(state).values() if isinstance(x, (list, bytearray))] == lists
