@@ -1692,9 +1692,10 @@ class TLV320AIC3204:  # noqa: PLR0904
         else:
             given = -1 if value is not None else 0  # A single filter
         if max(given, -given) > count:
+            name = "ADC" if adc else "DAC"
+            given = max(given, -given)
             raise ValueError(
-                f"The {'ADC' if adc else 'DAC'} processing block {block} has {count} biquads, "
-                f"got {max(given, -given)}"
+                f"The {name} processing block {block} has {count} biquads, got {given}"
             )
 
         try:
@@ -1803,7 +1804,8 @@ class TLV320AIC3204:  # noqa: PLR0904
             return
 
         if not adaptive:
-            raise RuntimeError(f"Power down the {'ADC' if adc else 'DAC'} to change its filters")
+            name = "ADC" if adc else "DAC"
+            raise RuntimeError(f"Power down the {name} to change its filters")
 
         # While running, the coefficients are written to the buffer that is not in use. Switch
         # buffers at the next sample and write the other one so that both stay the same.
