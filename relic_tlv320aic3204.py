@@ -523,6 +523,10 @@ class _PageRegister:
     page is stored on the driver object as ``_page_cache`` and is `None` when unknown.
     """
 
+    def __init__(self):
+        # Used again for each write, as the page is selected often while a filter changes
+        self._buffer = bytearray((_REG_PAGE, 0))
+
     def __get__(
         self, obj: Optional[I2CDeviceDriver], objtype: Optional[Type[I2CDeviceDriver]] = None
     ) -> Optional[int]:
@@ -530,8 +534,9 @@ class _PageRegister:
 
     def __set__(self, obj: I2CDeviceDriver, value: int):
         if value != obj._page_cache:
+            self._buffer[1] = value
             with obj.i2c_device as i2c:
-                i2c.write(bytes((_REG_PAGE, value)))
+                i2c.write(self._buffer)
             obj._page_cache = value
 
 
@@ -680,43 +685,64 @@ class _PagedVolumeRWBits(_PagedRWBits):
         super().__set__(obj, index)
 
 
+# Kept as constants so that checking a type does not build a tuple each time
+_NUMBER = (int, float)
+_SEQUENCE = (tuple, list)
+
+_MAX_BIQUADS = const(6)
+
+
 def _block_value(value) -> float:
     """The present value of a `synthio.BlockInput`: a number or a block such as `synthio.LFO`."""
-    if isinstance(value, (int, float)):
+    if isinstance(value, _NUMBER):
         return float(value)
     return float(value.value)
 
 
-def _given_coefficients(values) -> tuple:
-    """The coefficients ``(b0, b1, b2, a1, a2)`` of a filter that was given as its coefficients,
-    which have the denominator first like those of synthio: ``(a1, a2, b0, b1, b2)`` or
-    ``(a0, a1, a2, b0, b1, b2)``.
+def _given_coefficients(values, out: list) -> None:
+    """Stores the coefficients ``b0, b1, b2, a1, a2`` of a filter that was given as its
+    coefficients, which have the denominator first like those of synthio:
+    ``(a1, a2, b0, b1, b2)`` or ``(a0, a1, a2, b0, b1, b2)``.
     """
-    if len(values) == 5:
-        a1, a2, b0, b1, b2 = (float(x) for x in values)
-        return (b0, b1, b2, a1, a2)
-    if len(values) == 6:
-        a0, a1, a2, b0, b1, b2 = (float(x) for x in values)
-        return (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
-    raise ValueError("Need 5 (a1, a2, b0, b1, b2) or 6 (a0, a1, a2, b0, b1, b2) coefficients")
+    count = len(values)
+    if count != 5 and count != 6:  # noqa: PLR1714, a tuple would be built for each call
+        raise ValueError("Need 5 (a1, a2, b0, b1, b2) or 6 (a0, a1, a2, b0, b1, b2) coefficients")
+    first = count - 5
+    a0 = float(values[0]) if first else 1.0
+    out[0] = float(values[first + 2]) / a0
+    out[1] = float(values[first + 3]) / a0
+    out[2] = float(values[first + 4]) / a0
+    out[3] = float(values[first]) / a0
+    out[4] = float(values[first + 1]) / a0
 
 
-def _biquad_coefficients(biquad, sample_rate: int) -> tuple:  # noqa: PLR0912, PLR0914
-    """The coefficients ``(b0, b1, b2, a1, a2)`` of a biquad filter, normalized so that a0 is 1.
-    A `synthio.Biquad` is evaluated with the same formulas as synthio (the Audio EQ Cookbook) at
-    the sample rate of the codec.
+def _biquad_coefficients(biquad, sample_rate: int, out: list) -> None:  # noqa: PLR0912, PLR0914, PLR0915
+    """Stores the coefficients ``b0, b1, b2, a1, a2`` of a biquad filter in ``out``, normalized
+    so that a0 is 1. A `synthio.Biquad` is evaluated with the same formulas as synthio (the Audio
+    EQ Cookbook) at the sample rate of the codec.
+
+    This is called for each change of a filter that changes over time, so it is written to not
+    use the heap: there are no tuples, and the result goes to a list that is used again.
     """
     if biquad is None:
-        return (1.0, 0.0, 0.0, 0.0, 0.0)
+        out[0] = 1.0
+        out[1] = out[2] = out[3] = out[4] = 0.0
+        return
 
-    if isinstance(biquad, (tuple, list)):
-        return _given_coefficients(biquad)
+    if isinstance(biquad, _SEQUENCE):
+        _given_coefficients(biquad, out)
+        return
 
     if hasattr(biquad, "calculate_coefficients"):
         # Newer versions of CircuitPython evaluate the filter for any sample rate, also with the
         # denominator first
         a1, a2, b0, b1, b2 = biquad.calculate_coefficients(sample_rate)
-        return (b0, b1, b2, a1, a2)
+        out[0] = b0
+        out[1] = b1
+        out[2] = b2
+        out[3] = a1
+        out[4] = a2
+        return
 
     import synthio  # noqa: PLC0415
 
@@ -726,8 +752,9 @@ def _biquad_coefficients(biquad, sample_rate: int) -> tuple:  # noqa: PLR0912, P
     q = _block_value(biquad.Q)
     # Only the peaking and shelving filters have a gain. synthio reports an A that was not given
     # as 0, so it is not read for the other modes.
-    has_gain = mode in (modes.PEAKING_EQ, modes.LOW_SHELF, modes.HIGH_SHELF)  # noqa: PLR6201
-    a = _block_value(biquad.A) if has_gain else 1.0
+    peaking = mode == modes.PEAKING_EQ
+    shelf = mode == modes.LOW_SHELF or mode == modes.HIGH_SHELF  # noqa: PLR1714
+    a = _block_value(biquad.A) if peaking or shelf else 1.0
     if not 0 < frequency < sample_rate / 2:
         raise ValueError("Biquad frequency must be between 0 Hz and half of the sample rate")
     if q <= 0:
@@ -740,10 +767,14 @@ def _biquad_coefficients(biquad, sample_rate: int) -> tuple:  # noqa: PLR0912, P
     cos_w0 = math.cos(w0)
     alpha = sin_w0 / (2 * q)
 
-    if mode == modes.PEAKING_EQ:
-        b0, b1, b2 = 1 + alpha * a, -2 * cos_w0, 1 - alpha * a
-        a0, a1, a2 = 1 + alpha / a, -2 * cos_w0, 1 - alpha / a
-    elif mode in (modes.LOW_SHELF, modes.HIGH_SHELF):  # noqa: PLR6201, enums may not be hashable
+    if peaking:
+        b0 = 1 + alpha * a
+        b1 = -2 * cos_w0
+        b2 = 1 - alpha * a
+        a0 = 1 + alpha / a
+        a1 = -2 * cos_w0
+        a2 = 1 - alpha / a
+    elif shelf:
         sign = 1 if mode == modes.LOW_SHELF else -1
         k = 2 * math.sqrt(a) * alpha
         b0 = a * ((a + 1) - sign * (a - 1) * cos_w0 + k)
@@ -753,48 +784,42 @@ def _biquad_coefficients(biquad, sample_rate: int) -> tuple:  # noqa: PLR0912, P
         a1 = -sign * 2 * ((a - 1) + sign * (a + 1) * cos_w0)
         a2 = (a + 1) + sign * (a - 1) * cos_w0 - k
     else:
-        a0, a1, a2 = 1 + alpha, -2 * cos_w0, 1 - alpha
+        a0 = 1 + alpha
+        a1 = -2 * cos_w0
+        a2 = 1 - alpha
         if mode == modes.LOW_PASS:
-            b0, b1, b2 = (1 - cos_w0) / 2, 1 - cos_w0, (1 - cos_w0) / 2
+            b0 = b2 = (1 - cos_w0) / 2
+            b1 = 1 - cos_w0
         elif mode == modes.HIGH_PASS:
-            b0, b1, b2 = (1 + cos_w0) / 2, -(1 + cos_w0), (1 + cos_w0) / 2
+            b0 = b2 = (1 + cos_w0) / 2
+            b1 = -(1 + cos_w0)
         elif mode == modes.BAND_PASS:
-            b0, b1, b2 = alpha, 0.0, -alpha
+            b0 = alpha
+            b1 = 0.0
+            b2 = -alpha
         elif mode == modes.NOTCH:
-            b0, b1, b2 = 1.0, -2 * cos_w0, 1.0
+            b0 = b2 = 1.0
+            b1 = -2 * cos_w0
         else:
             raise ValueError("Unsupported biquad filter mode")
 
-    return (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+    out[0] = b0 / a0
+    out[1] = b1 / a0
+    out[2] = b2 / a0
+    out[3] = a1 / a0
+    out[4] = a2 / a0
 
 
-def _biquad_settings(biquad, sample_rate: int) -> tuple:
-    """What the coefficients of a filter are calculated from, to tell when they have changed."""
-    if biquad is None:
-        return (None,)
-    if isinstance(biquad, (tuple, list)):
-        return tuple(biquad)
-    a = biquad.A
-    return (
-        biquad,
-        sample_rate,
-        _block_value(biquad.frequency),
-        _block_value(biquad.Q),
-        0.0 if a is None else _block_value(a),
-    )
-
-
-def _filter_list(value) -> tuple:
-    """The filters of a value assigned to a filter of the codec: `None`, a filter, or a list or
-    tuple of filters. A filter given as a tuple of coefficients is not a list of filters.
+def _is_filter_list(value) -> bool:
+    """Whether a value assigned to a filter of the codec is a list or tuple of filters. A filter
+    given as a tuple of coefficients is not a list of filters.
     """
-    if value is None:
-        return ()
-    if isinstance(value, (tuple, list)) and not (
-        value and all(isinstance(x, (int, float)) for x in value)
-    ):
-        return tuple(value)
-    return (value,)
+    if not isinstance(value, _SEQUENCE):
+        return False
+    for x in value:
+        if not isinstance(x, _NUMBER):
+            return True
+    return not value
 
 
 def _fixed_point(value: float) -> int:
@@ -802,21 +827,101 @@ def _fixed_point(value: float) -> int:
     return min(max(round(value * 0x800000), -0x800000), 0x7FFFFF) & 0xFFFFFF
 
 
-def _biquad_registers(coefficients: tuple) -> tuple:
-    """The register values ``(N0, N1, N2, D1, D2)`` of a biquad of the codec and the gain in dB that
-    was applied to the numerator to keep it within range, 0 or less in steps of 0.5 dB to match
-    the steps of the digital volume. The transfer function of the codec is
+def _biquad_registers(coefficients: list, values: list, offset: int) -> float:
+    """Stores the register values ``N0, N1, N2, D1, D2`` of a biquad of the codec in ``values``
+    from ``offset``. Returns the gain in dB that was applied to the numerator to keep it within
+    range, 0 or less in steps of 0.5 dB to match the steps of the digital volume. The transfer
+    function of the codec is
     ``(N0 + 2 * N1 * z^-1 + N2 * z^-2) / (2^23 - 2 * D1 * z^-1 - D2 * z^-2)``.
     """
-    b0, b1, b2, a1, a2 = coefficients
-    numerator = (b0, b1 / 2, b2)
-    peak = max(abs(x) for x in numerator)
+    b0 = coefficients[0]
+    b1 = coefficients[1] / 2
+    b2 = coefficients[2]
+    peak = max(abs(b0), abs(b1), abs(b2))
     # 40 * log10(peak), without math.log10 which CircuitPython does not provide on every board
     gain = 0.0 if peak <= 1.0 else -math.ceil(40 * math.log(peak) / math.log(10)) / 2
     scale = 10 ** (gain / 20)
-    values = tuple(_fixed_point(x * scale) for x in numerator)
-    values += (_fixed_point(-a1 / 2), _fixed_point(-a2))
-    return values, gain
+    values[offset] = _fixed_point(b0 * scale)
+    values[offset + 1] = _fixed_point(b1 * scale)
+    values[offset + 2] = _fixed_point(b2 * scale)
+    values[offset + 3] = _fixed_point(-coefficients[3] / 2)
+    values[offset + 4] = _fixed_point(-coefficients[4])
+    return gain
+
+
+class _FilterState:
+    """What the driver knows about the biquads of the DAC or of the ADC. Its lists have a fixed
+    size and are changed in place, so that `TLV320AIC3204.update` can be called in a loop without
+    using the heap: memory that is used and dropped on each call makes CircuitPython stop to
+    collect it, which can be heard in audio that it generates.
+    """
+
+    def __init__(self):
+        self.block = None  # The processing block that ``written`` was written for
+        self.sample_rate = None
+        # What each biquad was last calculated from
+        self.filters = [self] * _MAX_BIQUADS  # Never equal to a filter: calculate all of them
+        self.frequency = [0.0] * _MAX_BIQUADS
+        self.q = [0.0] * _MAX_BIQUADS
+        self.a = [0.0] * _MAX_BIQUADS
+        # The result: the gain applied to fit each biquad, and its 5 register values
+        self.gains = [0.0] * _MAX_BIQUADS
+        self.values = [0] * (_MAX_BIQUADS * 5)
+        self.written = [None] * (_MAX_BIQUADS * 5)  # The values that the codec holds
+        self.changed = [False] * _MAX_BIQUADS  # Biquads whose values are not written yet
+        self.coefficients = [0.0] * 5
+        self.run = bytearray(1 + 30 * 4)  # A register, then the coefficients of up to a page
+
+    def forget(self) -> None:
+        """Calculate each biquad again the next time."""
+        for i in range(_MAX_BIQUADS):
+            self.filters[i] = self
+            self.changed[i] = False
+
+    def settings_changed(self, i: int, biquad) -> bool:  # noqa: PLR0911
+        """Whether what biquad ``i`` is calculated from differs from the last time. Remembers it."""
+        stored = self.filters[i]
+        if biquad is None:
+            if stored is None:
+                return False
+        elif isinstance(biquad, _SEQUENCE):
+            if stored is biquad:
+                return False  # Only a tuple is stored as it is, and it does not change
+            if isinstance(stored, tuple) and len(stored) == len(biquad):
+                for k in range(len(stored)):
+                    if stored[k] != biquad[k]:
+                        break
+                else:
+                    return False
+            biquad = tuple(biquad)
+        else:
+            a = biquad.A
+            a = 0.0 if a is None else _block_value(a)
+            frequency = _block_value(biquad.frequency)
+            q = _block_value(biquad.Q)
+            if (
+                stored is biquad
+                and frequency == self.frequency[i]
+                and q == self.q[i]
+                and a == self.a[i]
+            ):
+                return False
+            self.frequency[i] = frequency
+            self.q[i] = q
+            self.a[i] = a
+        self.filters[i] = biquad
+        return True
+
+    def wrote(self) -> None:
+        """The values of the biquads that changed are in the codec now."""
+        values = self.values
+        written = self.written
+        changed = self.changed
+        for i in range(_MAX_BIQUADS):
+            if changed[i]:
+                changed[i] = False
+                for k in range(i * 5, i * 5 + 5):
+                    written[k] = values[k]
 
 
 class TLV320AIC3204:  # noqa: PLR0904
@@ -941,8 +1046,8 @@ class TLV320AIC3204:  # noqa: PLR0904
 
         # The filters return to passing audio through unfiltered
         self._dac_filter = self._adc_filter = None
-        self._dac_filter_values = self._adc_filter_values = None
-        self._dac_filter_cache = self._adc_filter_cache = None
+        self._dac_filters = _FilterState()
+        self._adc_filters = _FilterState()
         self._dac_filter_gain = self._adc_filter_gain = 0.0
 
         # The processing blocks return to PRB_P1 and PRB_R1
@@ -1497,15 +1602,13 @@ class TLV320AIC3204:  # noqa: PLR0904
     _dac_adaptive_filtering: bool = _PagedRWBit(44, _REG_ADAPTIVE_FILTERING, 2)
     _dac_coefficient_buffer_switch: bool = _PagedRWBit(44, _REG_ADAPTIVE_FILTERING, 0)
 
-    # What was assigned to each filter, the register values last written to the codec with the
-    # processing block they were written for, and the gain applied to fit the filter
+    # What was assigned to each filter, what is known about its biquads (see `_FilterState`), and
+    # the gain applied to fit the filter
     _adc_filter = None
-    _adc_filter_values = None
-    _adc_filter_cache = None
+    _adc_filters = None
     _adc_filter_gain = 0.0
     _dac_filter = None
-    _dac_filter_values = None
-    _dac_filter_cache = None
+    _dac_filters = None
     _dac_filter_gain = 0.0
 
     @property
@@ -1573,76 +1676,100 @@ class TLV320AIC3204:  # noqa: PLR0904
         if self._adc_filter is not None:
             self._write_filter(True, self._adc_filter)
 
-    def _write_filter(self, adc: bool, value) -> None:  # noqa: PLR0914
+    def _write_filter(self, adc: bool, value) -> None:
         if adc:
             block = self.adc_processing_block
             counts = _ADC_PRB_BIQUADS
-            first = _ADC_BIQUAD_COEFFICIENT
-            name = "ADC"
+            state = self._adc_filters
         else:
             block = self.dac_processing_block
             counts = _DAC_PRB_BIQUADS
-            first = _DAC_BIQUAD_COEFFICIENT
-            name = "DAC"
-        prefix = "_adc" if adc else "_dac"
+            state = self._dac_filters
 
-        filters = _filter_list(value)
         count = counts[block - 1] if 1 <= block <= len(counts) else 0
-        if len(filters) > count:
+        if _is_filter_list(value):
+            given = len(value)
+        else:
+            given = -1 if value is not None else 0  # A single filter
+        if max(given, -given) > count:
+            name = "ADC" if adc else "DAC"
+            given = max(given, -given)
             raise ValueError(
-                f"The {name} processing block {block} has {count} biquads, got {len(filters)}"
+                f"The {name} processing block {block} has {count} biquads, got {given}"
             )
 
-        cache = getattr(self, prefix + "_filter_cache")
-        if cache is None or len(cache) != count:
-            cache = [None] * count
-        values, gain = self._calculate_filters(filters, cache)
+        try:
+            self._apply_filters(adc, state, value, given, count, block)
+        except Exception:
+            # The values are those of a filter that is not in the codec
+            state.forget()
+            raise
 
-        # Write only the coefficients that differ from what the codec holds
-        written = getattr(self, prefix + "_filter_values")
-        if written is None or written[0] != block:
-            changes = list(enumerate(values))
+        state.wrote()
+        if adc:
+            self._adc_filter = value
         else:
-            changes = [(i, v) for i, (v, w) in enumerate(zip(values, written[1])) if v != w]
-        coefficients = [(first[0] + i, v) for i, v in changes]
-        coefficients += [(first[1] + i, v) for i, v in changes]
+            self._dac_filter = value
+
+    def _apply_filters(  # noqa: PLR0913, PLR0917
+        self, adc: bool, state: _FilterState, value, given: int, count: int, block: int
+    ) -> None:
+        changed = self._calculate_filters(state, value, given, count, block)
+        gain = 0.0
+        gains = state.gains
+        for i in range(count):
+            gain += gains[i]
 
         # Lower the volume before the filters get louder and raise it after they get quieter
-        previous_gain = getattr(self, prefix + "_filter_gain")
+        previous_gain = self._adc_filter_gain if adc else self._dac_filter_gain
         louder = gain > previous_gain
         if louder:
             self._set_filter_gain(adc, gain)
-        if coefficients:
+        if changed:
             try:
-                self._write_coefficient_buffers(adc, coefficients)
+                self._write_coefficient_buffers(adc, state, count)
             except RuntimeError:
                 self._set_filter_gain(adc, previous_gain)
                 raise
         if not louder:
             self._set_filter_gain(adc, gain)
 
-        setattr(self, prefix + "_filter", value)
-        setattr(self, prefix + "_filter_values", (block, values))
-        setattr(self, prefix + "_filter_cache", cache)
-
-    def _calculate_filters(self, filters: tuple, cache: list) -> tuple:
-        """The register values of the biquads and the gain that was applied to fit them. ``cache``
-        holds the settings each biquad was last calculated from with the result, so that a biquad
-        is only calculated again when its settings change.
+    def _calculate_filters(  # noqa: PLR0913, PLR0917
+        self, state: _FilterState, value, given: int, count: int, block: int
+    ) -> bool:
+        """Calculate the register values of the biquads whose settings changed since they were
+        last calculated, and the gain that was applied to fit them. ``given`` is the number of
+        filters in ``value``, or -1 if it is a single filter. Returns whether any register value
+        differs from what the codec holds.
         """
-        values = []
-        gain = 0.0
         sample_rate = self.sample_rate
-        for i in range(len(cache)):
-            biquad = filters[i] if i < len(filters) else None
-            settings = _biquad_settings(biquad, sample_rate)
-            cached = cache[i]
-            if cached is None or cached[0] != settings:
-                cached = (settings,) + _biquad_registers(_biquad_coefficients(biquad, sample_rate))
-                cache[i] = cached
-            values.extend(cached[1])
-            gain += cached[2]
-        return values, gain
+        values = state.values
+        written = state.written
+        if state.block != block:
+            # Another processing block has other biquads: write all of them
+            state.block = block
+            state.forget()
+            for k in range(len(written)):
+                written[k] = None
+        if state.sample_rate != sample_rate:
+            state.sample_rate = sample_rate
+            state.forget()
+
+        any_changed = False
+        coefficients = state.coefficients
+        for i in range(count):
+            if given < 0:
+                biquad = None if i else value
+            else:
+                biquad = value[i] if i < given else None
+            if state.settings_changed(i, biquad):
+                _biquad_coefficients(biquad, sample_rate, coefficients)
+                state.gains[i] = _biquad_registers(coefficients, values, i * 5)
+                for k in range(i * 5, i * 5 + 5):
+                    if values[k] != written[k]:
+                        state.changed[i] = any_changed = True
+                        break
+        return any_changed
 
     def _set_filter_gain(self, adc: bool, gain: float) -> None:
         if adc:
@@ -1653,43 +1780,50 @@ class TLV320AIC3204:  # noqa: PLR0904
             self._dac_filter_gain = gain
             self._write_dac_volume()
 
-    def _write_coefficient_buffers(self, adc: bool, coefficients: list) -> None:
+    def _write_coefficient_buffers(self, adc: bool, state: _FilterState, count: int) -> None:
         if adc:
             pages = _ADC_COEFFICIENT_PAGES
+            first = _ADC_BIQUAD_COEFFICIENT
             running = self.left_adc_enabled or self.right_adc_enabled
-            prefix, name = "_adc", "ADC"
+            adaptive = self._adc_adaptive_filtering
         else:
             pages = _DAC_COEFFICIENT_PAGES
+            first = _DAC_BIQUAD_COEFFICIENT
             running = self.left_dac_enabled or self.right_dac_enabled
-            prefix, name = "_dac", "DAC"
+            adaptive = self._dac_adaptive_filtering
 
         if not running:
             # The coefficients are written to the buffer that is addressed, so write both
-            setattr(self, prefix + "_adaptive_filtering", True)
+            if not adaptive:
+                if adc:
+                    self._adc_adaptive_filtering = True
+                else:
+                    self._dac_adaptive_filtering = True
             for page in pages:
-                self._write_coefficients(page, coefficients)
+                self._write_coefficients(page, state, count, first)
             return
 
-        if not getattr(self, prefix + "_adaptive_filtering"):
+        if not adaptive:
+            name = "ADC" if adc else "DAC"
             raise RuntimeError(f"Power down the {name} to change its filters")
 
         # While running, the coefficients are written to the buffer that is not in use. Switch
         # buffers at the next sample and write the other one so that both stay the same.
-        self._write_coefficients(pages[0], coefficients)
-        if not self._switch_coefficient_buffers(prefix):
+        self._write_coefficients(pages[0], state, count, first)
+        if not self._switch_coefficient_buffers(adc):
             # The switch had to wait: the filters are not running yet, although they are powered,
             # which takes tens of milliseconds after power-up. Until then each buffer has its own
             # pages, and the switch makes the filters start with the buffer that was not written.
             # Write that one as well, then repeat the switch in case they have started by now.
-            self._write_coefficients(pages[1], coefficients)
-            self._switch_coefficient_buffers(prefix)
-        self._write_coefficients(pages[0], coefficients)
+            self._write_coefficients(pages[1], state, count, first)
+            self._switch_coefficient_buffers(adc)
+        self._write_coefficients(pages[0], state, count, first)
 
-    def _switch_coefficient_buffers(self, prefix: str) -> bool:
+    def _switch_coefficient_buffers(self, adc: bool) -> bool:
         """Switch the coefficient buffers and wait for it. Returns whether they switched at once,
         which they do at the next sample while the filters are running.
         """
-        name = prefix + "_coefficient_buffer_switch"
+        name = "_adc_coefficient_buffer_switch" if adc else "_dac_coefficient_buffer_switch"
         setattr(self, name, True)
         if not getattr(self, name):
             return True
@@ -1698,28 +1832,43 @@ class TLV320AIC3204:  # noqa: PLR0904
             pass
         return False
 
-    def _write_coefficients(self, page: int, coefficients: list) -> None:
+    def _write_coefficients(self, page: int, state: _FilterState, count: int, first: tuple) -> None:
+        """Write the biquads that changed to a coefficient buffer, for both channels."""
         # A coefficient is 3 registers followed by a reserved one, which is written as 0 so that
         # coefficients that follow one another are sent in a single write. This is the same as a
         # batch does, without its work for each write, as updating filters is time critical.
-        run = None
-        following = None
-        for number, value in coefficients:
-            if number != following or not number % 30:  # Each page holds 30 coefficients
-                if run is not None:
-                    self._write_run(run_page, run)
-                run_page = page + number // 30
-                run = bytearray((8 + (number % 30) * 4,))
-            run.extend(value.to_bytes(3, "big"))
-            run.append(0)
-            following = number + 1
-        if run is not None:
-            self._write_run(run_page, run)
+        run = state.run
+        values = state.values
+        changed = state.changed
+        length = 0
+        following = -1
+        run_page = page
+        for channel in first:  # The number of the first coefficient of each channel
+            for i in range(count):
+                if not changed[i]:
+                    continue
+                for k in range(i * 5, i * 5 + 5):
+                    number = channel + k
+                    if number != following or not number % 30:  # Each page holds 30 coefficients
+                        if length:
+                            self._write_run(run_page, run, length)
+                        run_page = page + number // 30
+                        run[0] = 8 + (number % 30) * 4
+                        length = 1
+                    value = values[k]
+                    run[length] = value >> 16
+                    run[length + 1] = (value >> 8) & 0xFF
+                    run[length + 2] = value & 0xFF
+                    run[length + 3] = 0
+                    length += 4
+                    following = number + 1
+        if length:
+            self._write_run(run_page, run, length)
 
-    def _write_run(self, page: int, run: bytearray) -> None:
+    def _write_run(self, page: int, run: bytearray, length: int) -> None:
         self._page = page
         with self.i2c_device as i2c:
-            i2c.write(run)
+            i2c.write(run, end=length)
 
     # Headphone Output
 
